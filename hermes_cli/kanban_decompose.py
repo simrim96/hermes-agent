@@ -74,6 +74,11 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - End EVERY child body with exactly one line: "Gate: <one shell command>"
+    — a single batched command (use && / ;) that verifies the deliverable
+    end-to-end. The worker runs it once, at the end; no prose gates, no
+    checklists the worker must interpret. Ask for targeted file reads
+    (paths + line ranges), never "read the whole X".
   - Write every title and body in ENGLISH, even if the parent task is in
     another language (English tokenizes cheaper on every worker model).
     Keep paths, identifiers and quoted UI strings verbatim.
