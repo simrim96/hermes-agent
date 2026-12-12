@@ -24,6 +24,9 @@ _HOUSEKEEPING_TOOLS = frozenset({"memory", "todo_list", "skill_manage", "session
 # Rounds whose visible line is the turn's reply if the follow-up is empty (no empty-response nudge):
 # housekeeping, and setup_beat, whose card already blocked for the user's answer.
 _LINE_IS_REPLY_TOOLS = _HOUSEKEEPING_TOOLS | {"setup_beat"}
+# Cheap RPC-style tools that do not consume the iteration budget (refunded, capped per turn):
+# programmatic tool calling and board/status reads the kanban protocol itself asks for.
+_SERVICE_TOOL_NAMES = frozenset({"execute_code", "kanban_show", "kanban_heartbeat", "kanban_list", "todo_list"})
 
 
 @dataclass
@@ -202,10 +205,19 @@ def run_tool_round(
     # Defer the paragraph break: _fire_stream_delta() prepends one "\n\n" when real
     # text arrives, so tool iterations don't stack blank lines.
     agent._stream_needs_break = True
-    # Refund the iteration when the ONLY tool was execute_code (programmatic tool
-    # calling) — cheap RPC-style calls shouldn't eat the budget.
-    if {tc.function.name for tc in assistant_message.tool_calls} == {"execute_code"}:
-        agent.iteration_budget.refund()
+    # Refund the iteration when the round's only tools are cheap service calls
+    # (execute_code programmatic tool calling, kanban_show/heartbeat/list, todo_list):
+    # status polling and RPC-style reads are not work, and the kanban protocol itself
+    # asks a worker to heartbeat during long subprocesses. Capped per turn so a model
+    # cannot spin on them forever.
+    _service_only = {tc.function.name for tc in assistant_message.tool_calls}
+    if _service_only and _service_only <= _SERVICE_TOOL_NAMES:
+        if getattr(agent, "_api_call_count", 0) <= 1:
+            agent._service_refunds = 0  # per-turn cap, not per-session
+        _refunds = getattr(agent, "_service_refunds", 0)
+        if _refunds < 25:
+            agent._service_refunds = _refunds + 1
+            agent.iteration_budget.refund()
 
     _ptc = compress_after_tool_results(
         agent, messages=messages, system_message=system_message, user_message=user_message,

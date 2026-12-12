@@ -532,11 +532,12 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
 # worker as stale. The model is not required to call the explicit ``kanban_heartbeat`` tool for this to work
 # — that tool stays available for workers that want to attach a note or pre-emptively extend a claim across
 # a known-long op. Constraints: - Best-effort: never raise. The agent loop must not care if the bridge fails
-# (board missing, DB locked, etc.). - Rate-limited to one DB write per 60s per-process; runtime activity can
+# (board missing, DB locked, etc.). - Rate-limited to one DB write per _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS
+# (20s) per-process; runtime activity can
 # tick on every chunk/tool result and we don't need that resolution. - No-op outside dispatcher-spawned
 # worker context (no ``HERMES_KANBAN_TASK``). - No durable note on these auto-heartbeats; that's reserved
 # for the explicit tool which carries a model-supplied note.
-_AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 60.0
+_AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS = 20.0
 _auto_heartbeat_last_attempt: float = 0.0
 _auto_heartbeat_fence_warned = False
 

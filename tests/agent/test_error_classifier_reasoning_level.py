@@ -23,6 +23,12 @@ _GROQ_400 = (
     "Error code: 400 - {'error': {'message': \"'reasoning_effort' must be one of 'low', "
     "'medium', or 'high'\", 'type': 'invalid_request_error'}}"
 )
+# TabbyAPI fork chat template: Jinja TemplateError instead of an enum message, closed set
+# {xhigh, medium, low} so the disable (``none``) is refused — same floor-step-up shape.
+_TABBY_TEMPLATE_400 = (
+    'HTTP 400: {"detail":"TemplateError: Unexpected reasoning effort none. '
+    'Supported types are xhigh (default), medium, and low."}'
+)
 
 
 class _APIError(Exception):
@@ -31,7 +37,7 @@ class _APIError(Exception):
         self.status_code = status_code
 
 
-@pytest.mark.parametrize("body", [_TOKENPLAN_400, _OFF_LOW_HIGH_MAX_400, _GROQ_400])
+@pytest.mark.parametrize("body", [_TOKENPLAN_400, _OFF_LOW_HIGH_MAX_400, _GROQ_400, _TABBY_TEMPLATE_400])
 def test_closed_level_set_rejection_is_reasoning_mandatory(body):
     result = classify_api_error(_APIError(body, 400), provider="custom", model="m")
     assert result.reason == FailoverReason.reasoning_mandatory

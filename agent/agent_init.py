@@ -40,6 +40,7 @@ from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.agent_init_memory_provider import resolve_memory_provider
 from agent.think_scrubber import StreamingThinkScrubber
+from agent.local_output_guard import ToolCallTextScrubber as _LocalToolCallScrubber
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig, ToolCallGuardrailController
 )
@@ -551,6 +552,8 @@ _STREAM_STATE: dict[str, Any] = {
     # per-delta regexes (both tags must be in one string).
     "_stream_context_scrubber": StreamingContextScrubber,
     "_stream_think_scrubber": StreamingThinkScrubber,
+    # Local patch: hides Qwen-native XML tool-call text + stray CJK in the live stream.
+    "_stream_toolcall_scrubber": _LocalToolCallScrubber,
     "_current_streamed_assistant_text": "",  # so a later completed interim isn't re-sent
     "_delivered_interim_texts": set,  # interims this user turn (spans Codex continuations)
     # Single-writer guard for the delta sink: each attempt claims a monotonic writer token and
@@ -1040,9 +1043,11 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.
     from agent.delegation_context import owned_kanban_task
-    from agent.prompt_builder import KANBAN_GUIDANCE
+    from agent.prompt_builder import KANBAN_GUIDANCE, kanban_handoff_block
     agent._kanban_worker_guidance = (
-        KANBAN_GUIDANCE if owned_kanban_task() and "kanban_show" in agent.valid_tool_names else ""
+        KANBAN_GUIDANCE + kanban_handoff_block()
+        if owned_kanban_task() and "kanban_show" in agent.valid_tool_names
+        else ""
     )
     if agent.quiet_mode:
         return
@@ -1935,6 +1940,8 @@ def _build_context_engine(agent, _agent_cfg, cs, _custom_providers, _effective_c
     ):
         if hasattr(_cc, _attr):
             setattr(_cc, _attr, _value)
+    # PATCH LOCALE (perso su update, vedi skill strata-qwen4-laptop): rotta aux solo-micro.
+    _cc._micro_route = _cfg_dict(_agent_cfg, "compression").get("micro_route") or None
     if cs.prepare_ahead and isinstance(_cc, ContextCompressor):
         from agent.prepared_compaction import PreparedCompaction
         _cc.prepared_compaction = PreparedCompaction()

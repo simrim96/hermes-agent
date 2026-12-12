@@ -1913,6 +1913,13 @@ DEFAULT_CONFIG = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Per-model cap: positive int = at most N workers on the SAME backend
+        # model (the assignee profile's configured model/provider, or the
+        # task's `set-model` override) across the HOST, even when global
+        # headroom exists. Lets a local and a remote profile run in parallel
+        # while a single llama.cpp KV slot never gets two workers.
+        # None = no per-model cap.
+        "max_in_progress_per_model": None,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

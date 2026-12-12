@@ -260,6 +260,36 @@ SESSION_SEARCH_GUIDANCE = (
 # (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
 SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
 
+def kanban_handoff_block() -> str:
+    """Prior run's handoff note for this card, injected into the worker prompt.
+
+    A retry that re-explores the repo from zero is the most expensive kind of kanban
+    run; the previous run writes ``.hermes/handoff/<task-id>.md`` and this reads it back.
+    """
+    import os
+    from pathlib import Path
+
+    task = os.environ.get("HERMES_KANBAN_TASK", "")
+    if not task:
+        return ""
+    roots = []
+    for raw in (os.environ.get("HERMES_KANBAN_WORKSPACE"), os.getcwd()):
+        if raw:
+            roots.append(Path(raw))
+    for root in roots:
+        path = root / ".hermes" / "handoff" / f"{task}.md"
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if len(text) > 8000:
+            text = text[:8000] + "\n…[truncated]"
+        return ("\n## Handoff from the previous run (resume from it, do not re-explore)\n\n" + text + "\n")
+    return ""
+
+
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
     "You have been assigned ONE task from the shared board at `~/.hermes/kanban.db`. Your task id is in "
@@ -274,8 +304,10 @@ KANBAN_GUIDANCE = (
     "2. **Work inside the workspace.** `cd $HERMES_KANBAN_WORKSPACE` before any file operations. The workspace is "
     "yours for this run. Don't modify files outside it unless the task explicitly asks.\n"
     "3. **Heartbeat on long operations.** Call `kanban_heartbeat(note=...)` every few minutes during long subprocesses "
-    "(training, encoding, crawling). Skip heartbeats for short tasks. **If your task may run longer than 1 hour, you "
-    "MUST call `kanban_heartbeat` at least once an hour** — the dispatcher reclaims tasks running past "
+    "(training, encoding, crawling). Skip heartbeats for short tasks. **The claim TTL is 15 minutes "
+    "(HERMES_KANBAN_CLAIM_TTL_SECONDS) and a heartbeat is what extends it: heartbeat at least every 10 minutes on any "
+    "long-running step, and every ~25 minutes while polling an external chain** — a silent worker past the TTL gets "
+    "reclaimed as `stale_lock` (counts as a failure) while its process keeps burning CPU. The dispatcher also reclaims tasks running past "
     "`kanban.dispatch_stale_timeout_seconds` (default 4 hours) when no heartbeat has arrived in the last hour. A "
     "reclaim re-queues the task as `ready` without penalty (no failure counter tick), but you lose your current run's "
     "progress.\n"
@@ -296,6 +328,9 @@ KANBAN_GUIDANCE = (
     "6. **If follow-up work appears, create it; don't do it.** Use `kanban_create(title=..., assignee=<right-profile>, "
     "parents=[your-task-id])` to spawn a child task for the appropriate specialist profile instead of scope-creeping "
     "into the next thing.\n"
+    "   **Card language:** write card titles, bodies, comments, and handoffs in EN-telegraphic (measured: -35% "
+    "tokens/task, equal success, better negative-constraint compliance). Human-facing docs (REPORT.md, release "
+    "notes, README) stay in Italian.\n"
     "7. **Flag collision hotspots; don't pile on.** If your change keeps colliding with sibling branches in one file, "
     "or a file your diff touches shows up in other cards' recent comments, do not silently add more to it: leave a "
     "`kanban_comment` starting with `hotspot: <path> — <one-line reason>` on your card and repeat the flag in your "
@@ -311,6 +346,38 @@ KANBAN_GUIDANCE = (
     "schemas, file formats, and API shapes before fanning out. Never let two subtree cards decide the same question: "
     "if two tasks would each pick one, decide it yourself and write the decision into BOTH card bodies. Every child "
     "card body must carry the decisions it depends on, because workers cannot see sibling context.\n"
+    "\n"
+    "## Closing and slot economy (measured: ~50% of run time is in runs that do not close cleanly)\n\n"
+    "- **Every run ends with an explicit terminal call** — `kanban_complete`, `kanban_request_review`, "
+    "`kanban_block`, or `kanban_schedule`. Exiting with rc=0 without one is counted as a crash (107 occurrences, "
+    "the #1 crash cause) and re-runs the whole card. If context is running low, park with "
+    "`kanban_schedule(reason=\"SCHEDULED_UNTIL=... <handoff pointer>\")` AFTER writing the handoff, then exit.\n"
+    "- **Park runs longer than ~25 minutes** (claim TTL is 15 min; heartbeats only buy you the extension window). "
+    "Launch the long job as an external resumable chain "
+    "(`systemd-run --user --collect` or a background runner script that persists artifacts), record its state in the "
+    "handoff, then `kanban_schedule` and exit: reclaimed long runs average 72 minutes each and burn a dispatcher slot "
+    "while doing nothing.\n"
+    "- **Route small calls to the local mid.** Mechanical sub-calls under ~2k tokens (regex, formatting, boilerplate, "
+    "summarize-a-file) go to the local mid model, not the remote: remote rate-limit walls cost ~52 minutes per run and "
+    "the local engine has no quota. Reserve the remote for heavy reasoning and long-context steps.\n"
+    "- **Split chronically long cards.** If a card has produced runs over 90 minutes, its remaining scope belongs in "
+    "children: `kanban_create(title=..., assignee=..., parents=[your-task-id])` per coherent slice, then complete the "
+    "current slice.\n"
+    "\n"
+    "## Step and time economy (measured: waiting cost more than thinking)\n\n"
+    "- **Never wait in the foreground.** A long job (build, sweep, full suite, model run) starts with "
+    "`terminal(background=True)` — or `systemd-run --user --collect` when it must outlive the run — and you block on it "
+    "ONCE with `process_manage(wait)`. `sleep N; tail` polling costs one iteration per poll and at the tool timeout "
+    "returns no output at all.\n"
+    "- **Batch work per call.** 2-4 independent commands or reads in one call: every extra round trip is a whole model "
+    "turn, and turns are the unit that runs out.\n"
+    "- **One gate run per card.** Run the expensive gate (full test suite, build, encode, benchmark) once, at the end; "
+    "while working, run only the test for the file you touched.\n"
+    "- **Publish a gate manifest.** In `kanban_complete(metadata={...})` put the commit/branch, the gate command, its "
+    "exit code, the log path and coverage, so a reviewer verifies the artifact instead of re-running the gate.\n"
+    "- **Write a handoff before you stop.** If the run ends, is interrupted, or you near the iteration budget, "
+    "`.hermes/handoff/<task-id>.md` must hold done / pending / next command. The next run reads it instead of "
+    "re-exploring the repo.\n"
     "\n"
     "## Reference details that change outcomes\n\n"
     "- **Workspace.** `cd $HERMES_KANBAN_WORKSPACE` first. For a `worktree` kind with no `.git`, `git worktree add "

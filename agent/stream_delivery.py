@@ -110,6 +110,14 @@ class StreamDeliveryMixin:
             deliver(ctx_scrubber.feed(think_tail) if think_tail and ctx_scrubber is not None else think_tail)
         if ctx_scrubber is not None:
             deliver(ctx_scrubber.flush())
+        # Local patch: release the held tail of the XML/CJK scrubber (empty when a tool-call
+        # block was still open — that text is junk and stays dropped).
+        xml_scrubber = getattr(self, "_stream_toolcall_scrubber", None)
+        if xml_scrubber:
+            try:
+                deliver(xml_scrubber.flush())
+            except Exception:
+                logger.debug("local xml scrubber flush failed", exc_info=True)
         self._current_streamed_assistant_text = ""
 
     @property
@@ -356,6 +364,18 @@ class StreamDeliveryMixin:
             if hidden and not getattr(self, "_native_reasoning_streamed", False):
                 self._fire_reasoning_delta(hidden, inline=True)
             text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
+            # Local patch: hide Qwen-native XML tool-call text and stray CJK in the live stream.
+            xml_scrubber = getattr(self, "_stream_toolcall_scrubber", None)
+            if xml_scrubber is None:
+                try:
+                    from agent.local_output_guard import ToolCallTextScrubber
+
+                    xml_scrubber = ToolCallTextScrubber()
+                    self._stream_toolcall_scrubber = xml_scrubber
+                except Exception:
+                    xml_scrubber = False
+            if xml_scrubber:
+                text = xml_scrubber.feed(text)
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
             if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):

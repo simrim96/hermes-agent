@@ -126,6 +126,12 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_per_model_capped: list[tuple[str, str, int]] = field(default_factory=list)
+    """``(task_id, model_key, current_running_count)`` deferred because the
+    assignee's backend model (``provider/model`` from profile config or the
+    task's ``set-model`` override) is at ``kanban.max_in_progress_per_model``.
+    Lets a local and a remote profile run in parallel while a single
+    llama.cpp KV slot never gets two workers. Picked up on a later tick."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -1402,6 +1408,25 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
+    # LOCAL PATCH (perso su update): la morte del backend LLM condiviso
+    # (:8080 OOM/restart) produce EOFError/managed_worker_failed su TUTTI i
+    # worker in volo insieme. Non e' colpa della card: non caricare il
+    # breaker. Storm guard: se la stessa card perde >6 worker in un'ora,
+    # ricomincia a contare (worker che crasha davvero non deve loopare).
+    if not infrastructure and (
+        "managed worker lost: EOFError" in error
+        or "managed worker lost: managed_worker_failed" in error
+        or "owner admission settled interrupted" in error
+        or "owner admission settled failed" in error
+    ):
+        _lost_recent = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND status = 'crashed'"
+            " AND error LIKE '%managed worker lost%'"
+            " AND coalesce(ended_at, started_at) > ?",
+            (task_id, time.time() - 3600),
+        ).fetchone()[0]
+        if _lost_recent < 6:
+            infrastructure = True
     with _kb.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "
@@ -1904,24 +1929,49 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
-def count_running_tasks(conn: sqlite3.Connection) -> int:
+def _exempt_profiles() -> frozenset:
+    """Lowercased assignee names exempt from the global spawn caps (local patch).
+
+    Reads ``kanban.max_in_progress_exempt_profiles`` (list[str]). Workers of
+    these profiles neither count against ``kanban.max_in_progress`` /
+    ``kanban.max_spawn`` nor are blocked when the cap is reached — for
+    API-backed profiles (e.g. claude on Anthropic) that must not queue behind
+    local-model slots. Fails open to an empty set.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "max_in_progress_exempt_profiles")
+    except Exception:
+        return frozenset()
+    if not isinstance(raw, (list, tuple, set)):
+        return frozenset()
+    return frozenset(str(x).strip().lower() for x in raw if str(x).strip())
+
+
+def count_running_tasks(conn: sqlite3.Connection, exclude: tuple = ()) -> int:
     """Number of tasks in ``status='running'``.
 
     Used by the multi-board sweep to count OTHER boards' workers against the
     host-level budget — the memory-derived cap bounds the machine, not the
     board. Fails open to 0 so a broken board doesn't brick dispatch on healthy ones.
+
+    ``exclude``: lowercased assignee names that must NOT count (local patch:
+    ``kanban.max_in_progress_exempt_profiles``).
     """
     try:
-        return int(
-            conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        )
+        sql = "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+        params: tuple = ()
+        if exclude:
+            placeholders = ",".join("?" * len(exclude))
+            sql += f" AND (assignee IS NULL OR LOWER(assignee) NOT IN ({placeholders}))"
+            params = tuple(exclude)
+        return int(conn.execute(sql, params).fetchone()[0])
     except Exception:
         return 0
 
 
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+def count_running_tasks_other_boards(board: Optional[str] = None, exclude: tuple = ()) -> int:
     """Total ``running`` tasks across every board EXCEPT ``board``.
 
     Caps bound the HOST, but each board's tick only sees its own DB; without
@@ -1949,13 +1999,77 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = _kbc.connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                total += count_running_tasks(other, exclude)
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
         except Exception:
             continue
     return total
+
+
+def _model_key_for_task(assignee, model_override=None, provider_override=None):
+    """Backend identity ``provider/model`` for the per-model concurrency cap.
+
+    The assignee profile's ``config.yaml`` model block is the source of
+    truth; task-level ``set-model`` overrides win over it. Returns ``None``
+    when the model cannot be resolved — the cap then fails OPEN for that
+    task (never brick dispatch on unreadable profile metadata).
+    """
+    model = provider = None
+    try:
+        from hermes_cli import profiles as _profiles
+        model, provider = _profiles._read_config_model(_profiles.get_profile_dir(assignee))
+    except Exception:
+        model = provider = None
+    if model_override:
+        model = model_override
+    if provider_override:
+        provider = provider_override
+    if not model:
+        return None
+    return f"{provider or 'default'}/{model}"
+
+
+def running_model_keys_other_boards(board: Optional[str] = None) -> list:
+    """Model keys of ``running`` tasks across every board EXCEPT ``board``.
+
+    The per-model cap bounds the HOST (one llama.cpp KV slot is one slot no
+    matter which board claimed the card), so a sibling board's worker must
+    consume this board's budget too. Same fail-open semantics as
+    :func:`count_running_tasks_other_boards`.
+    """
+    keys: list = []
+    try:
+        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        return keys
+    for meta in boards:
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            if current_path is not None and str(path.resolve()) == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                for r in other.execute(
+                    "SELECT assignee, model_override, provider_override FROM tasks "
+                    "WHERE status = 'running'"
+                ):
+                    keys.append(_model_key_for_task(
+                        r["assignee"], r["model_override"], r["provider_override"]))
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+    return keys
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -1990,6 +2104,7 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_model: Optional[int] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
@@ -2013,6 +2128,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_per_model=max_in_progress_per_model,
             reconcile_orphans=reconcile_orphans,
         )
 
@@ -2063,6 +2179,8 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    per_model_cap: Optional[int] = None,
+    per_model_running: Optional[dict[str, int]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2097,6 +2215,23 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
+    # Per-model cap: two workers on the SAME backend model (one local
+    # llama.cpp KV slot, one API quota) thrash each other; a task routed to
+    # a different backend may spawn in parallel. Task-level set-model wins
+    # over the profile's configured model.
+    model_key = None
+    if per_model_cap is not None:
+        _rk = row.keys()
+        model_key = _model_key_for_task(
+            assignee,
+            row["model_override"] if "model_override" in _rk else None,
+            row["provider_override"] if "provider_override" in _rk else None,
+        )
+        if model_key is not None:
+            current = (per_model_running or {}).get(model_key, 0)
+            if current >= per_model_cap:
+                result.skipped_per_model_capped.append((task_id, model_key, current))
+                return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -2117,6 +2252,8 @@ def _dispatch_lane_task(
         # ticks re-query from the DB.
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
+        if per_model_cap is not None and model_key is not None and per_model_running is not None:
+            per_model_running[model_key] = per_model_running.get(model_key, 0) + 1
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
@@ -2251,21 +2388,24 @@ def _tick_spawn_budget(
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
     # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
+    exempt = _exempt_profiles()
+    exclude = tuple(exempt) if exempt else ()
     running_count = 0
     spawn_budget: Optional[int] = None
     if max_spawn is not None or max_in_progress is not None:
-        running_count = count_running_tasks(conn)
+        running_count = count_running_tasks(conn, exclude)
 
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
-            return False, None
+            # Exempt profiles may still spawn: budget 0 blocks non-exempt only.
+            return (True, 0) if exempt else (False, None)
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
+        total_running = running_count + count_running_tasks_other_boards(board, exclude)
         if total_running >= max_in_progress:
-            return False, None
+            return (True, 0) if exempt else (False, None)
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
@@ -2296,7 +2436,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, model_override, provider_override FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2308,6 +2448,8 @@ def _any_spawnable_review(
     *,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    per_model_cap: Optional[int] = None,
+    per_model_running: Optional[dict[str, int]] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2329,6 +2471,15 @@ def _any_spawnable_review(
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
+        if per_model_cap is not None:
+            _rk = row.keys()
+            mk = _model_key_for_task(
+                assignee,
+                row["model_override"] if "model_override" in _rk else None,
+                row["provider_override"] if "provider_override" in _rk else None,
+            )
+            if mk is not None and (per_model_running or {}).get(mk, 0) >= per_model_cap:
+                continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
     return False
@@ -2365,6 +2516,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_model: Optional[int] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
@@ -2407,6 +2559,27 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
+    # Per-model cap (#host-wide): workers bound to the SAME backend model
+    # (profile config model/provider, or the task's set-model override) share
+    # one KV slot / quota, so the cap counts running tasks per model key —
+    # including other boards', because the cap bounds the HOST, not the board.
+    per_model_cap = max_in_progress_per_model if (
+        isinstance(max_in_progress_per_model, int)
+        and max_in_progress_per_model > 0
+    ) else None
+    per_model_running: dict[str, int] = {}
+    if per_model_cap is not None:
+        for mrow in conn.execute(
+            "SELECT assignee, model_override, provider_override FROM tasks "
+            "WHERE status = 'running'"
+        ):
+            key = _model_key_for_task(
+                mrow["assignee"], mrow["model_override"], mrow["provider_override"])
+            if key is not None:
+                per_model_running[key] = per_model_running.get(key, 0) + 1
+        for key in running_model_keys_other_boards(board):
+            if key is not None:
+                per_model_running[key] = per_model_running.get(key, 0) + 1
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
@@ -2415,19 +2588,24 @@ def _dispatch_once_locked(
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        per_model_cap=per_model_cap, per_model_running=per_model_running,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        per_model_cap=per_model_cap, per_model_running=per_model_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
+    exempt = _exempt_profiles()
     spawned = 0
+    budget_spent = 0
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
-            break
         row_assignee = row["assignee"]
+        is_exempt = bool(exempt) and bool(row_assignee) and row_assignee.lower() in exempt
+        if not is_exempt and ready_budget is not None and budget_spent >= ready_budget:
+            break
         if not row_assignee:
             # Honour kanban.default_assignee so an unassigned task doesn't
             # park in 'ready' forever.
@@ -2438,25 +2616,34 @@ def _dispatch_once_locked(
                 continue
             row_assignee = default_assignee
             result.auto_assigned_default.append(row["id"])
+            is_exempt = bool(exempt) and row_assignee.lower() in exempt
         if _dispatch_lane_task(conn, row, row_assignee, result, lane="ready", **lane_kwargs):
             spawned += 1
+            if not is_exempt:
+                budget_spent += 1
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
     # checks the FULL shared ``spawn_budget`` — the reservation above caps the
     # ready lane, it grants no extra capacity here.
     for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
+        _ra = row["assignee"]
+        _is_exempt = bool(exempt) and bool(_ra) and _ra.lower() in exempt
+        if not _is_exempt and spawn_budget is not None and budget_spent >= spawn_budget:
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
+            if not _is_exempt:
+                budget_spent += 1
     return result
 
 
-def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
+def _positive_int(value: Any, default: Optional[int], *, minimum: int = 1) -> Optional[int]:
+    # ``default`` may be None: callers that treat "unset" as "no cap" pass
+    # None through (kanban.max_in_progress_per_profile / _per_model).
     try:
         parsed = int(value)
     except (TypeError, ValueError):
@@ -2940,12 +3127,21 @@ def run_daemon(
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
             max_in_progress = resolve_max_in_progress(configured_max_in_progress())
+            try:
+                from hermes_cli.config import load_config_readonly
+                _kcfg = (load_config_readonly() or {}).get("kanban", {}) or {}
+            except Exception:
+                _kcfg = {}
             with contextlib.closing(_kbc.connect()) as conn:
                 res = dispatch_once(
                     conn,
                     max_spawn=max_spawn,
                     max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
+                    max_in_progress_per_profile=_positive_int(
+                        _kcfg.get("max_in_progress_per_profile"), None),
+                    max_in_progress_per_model=_positive_int(
+                        _kcfg.get("max_in_progress_per_model"), None),
                 )
             if on_tick is not None:
                 with contextlib.suppress(Exception):

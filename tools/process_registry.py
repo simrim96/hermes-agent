@@ -121,6 +121,43 @@ _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# Transient scopes: MemoryHigh + MemorySwapMax. Dropped by the probe if the
+# systemd in use rejects them (see _systemd_run_user_scope_available).
+_SYSTEMD_SCOPE_MEM_PROPS = True
+# Swap ammesso a un worker: solo un cuscinetto. Senza cap, un runaway finisce
+# in zram/swap e mette in reclaim l'intera macchina invece di morire.
+_DEFAULT_WORKER_SWAP_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _worker_slice() -> str:
+    """Slice systemd che ospita gateway e worker (``HERMES_WORKER_SLICE``).
+
+    Il cap della slice limita la SOMMA dell'albero: senza, 3 worker da 4G piu'
+    un gateway da 9G fanno 21G su un host da 16G, cioe' OOM globale anche con
+    ogni singolo processo a posto."""
+    return os.getenv("HERMES_WORKER_SLICE", "hermes-workers.slice").strip() or "hermes-workers.slice"
+
+
+def _worker_swap_max_bytes() -> int:
+    """Cap swap del worker (``TERMINAL_LOCAL_SWAP_MAX_MB``, default 512 MiB).
+
+    A worker that blows past ``MemoryMax`` must die inside its own cgroup: if it
+    can spill GBs into swap first, every other process on the host starves for
+    minutes (measured: 13G allocation with swap unlimited held the box in
+    reclaim >5 min instead of triggering the in-cgroup OOM kill)."""
+    override = os.getenv("TERMINAL_LOCAL_SWAP_MAX_MB", "").strip()
+    if override:
+        try:
+            parsed = int(override) * 1024 * 1024
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            return parsed
+        logger.warning(
+            "Ignoring invalid TERMINAL_LOCAL_SWAP_MAX_MB=%r; expected a non-negative integer MiB",
+            override,
+        )
+    return _DEFAULT_WORKER_SWAP_MAX_BYTES
 
 
 def _worker_memory_max_bytes() -> int:
@@ -181,12 +218,37 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
-    ``--expand-environment=no`` keeps the command byte-identical (#132385)."""
+    ``--expand-environment=no`` keeps the command byte-identical (#132385).
+
+    ``MemoryHigh`` == ``MemoryMax`` and a small ``MemorySwapMax``: with
+    ``MemoryHigh`` below the max the kernel *throttles* instead of killing, so a
+    runaway worker (a pytest allocating GBs) keeps the whole box in reclaim for
+    minutes; equal values give an immediate in-cgroup kill, and the swap cap
+    stops it from spilling and starving every other process on a 16G host.
+    Older systemd that rejects the extra properties is handled by the probe
+    (``_SYSTEMD_SCOPE_MEM_PROPS`` drops them)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
+    memory_max = _worker_memory_max_bytes()
+    mem_props = (
+        [
+            "--property",
+            f"MemoryHigh={memory_max}",
+            "--property",
+            f"MemorySwapMax={_worker_swap_max_bytes()}",
+        ]
+        if _SYSTEMD_SCOPE_MEM_PROPS
+        else []
+    )
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
+        # Ogni worker dentro la stessa slice del gateway: il tetto della slice
+        # limita la SOMMA di gateway+worker (3 worker da 4G + gateway 9G = 21G
+        # su un host da 16G = OOM globale). Con la slice i singoli cap restano,
+        # ma il totale non sfonda il budget della macchina.
+        "--slice", _worker_slice(),
         "--property", "MemoryAccounting=yes",
-        "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", f"MemoryMax={memory_max}",
+        *mem_props,
         "--", *argv,
     ]
 
@@ -264,6 +326,7 @@ def _systemd_run_user_scope_available() -> bool:
     Use ``/bin/sh -c 'exit 0'``: NixOS provides ``/bin/sh`` but not ``/bin/true``
     (#105365), regardless of the gateway service's PATH."""
     global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT, _SYSTEMD_RUN_NO_EXPAND
+    global _SYSTEMD_SCOPE_MEM_PROPS
     verdict = _systemd_scope_cached()
     if verdict is not None:
         return verdict
@@ -282,7 +345,7 @@ def _systemd_run_user_scope_available() -> bool:
                 if binary:
                     # Unique unit avoids collisions; the timeout bounds D-Bus.
                     probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-                    for _attempt in range(2):
+                    for _attempt in range(3):
                         result = subprocess.run(
                             _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
                             stdin=subprocess.DEVNULL, capture_output=True,
@@ -290,11 +353,22 @@ def _systemd_run_user_scope_available() -> bool:
                             env=systemd_user_bus_env(),
                             check=False,
                         )
-                        if not (result.returncode and _SYSTEMD_RUN_NO_EXPAND
-                                and b"expand-environment" in (result.stderr or b"")):
+                        stderr = result.stderr or b""
+                        if not result.returncode:
                             break
-                        # systemd < 254 rejects the option: drop it and probe again.
-                        _SYSTEMD_RUN_NO_EXPAND = False
+                        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in stderr:
+                            # systemd < 254 rejects the option: drop it and probe again.
+                            _SYSTEMD_RUN_NO_EXPAND = False
+                            continue
+                        if _SYSTEMD_SCOPE_MEM_PROPS and (
+                            b"MemoryHigh" in stderr or b"MemorySwapMax" in stderr
+                        ):
+                            # Older systemd rejects the extra resource controls:
+                            # keep the scope working (MemoryMax only) rather than
+                            # failing every worker spawn.
+                            _SYSTEMD_SCOPE_MEM_PROPS = False
+                            continue
+                        break
                     available = result.returncode == 0
                     if not available:
                         logger.debug(

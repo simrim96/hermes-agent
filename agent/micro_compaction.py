@@ -127,6 +127,14 @@ class MicroCompactionMixin:
             "temperature": 0.1,
         }
         self._apply_summary_route(call_kwargs)
+        # PATCH LOCALE (perso su update, vedi skill strata-qwen4-laptop): micro-compact può
+        # usare una rotta aux dedicata (compression.micro_route) invece della route condivisa
+        # con la compattazione full, che non sta nel ctx del modello locale.
+        _mr = getattr(self, "_micro_route", None)
+        if isinstance(_mr, dict):
+            for _k in ("provider", "model", "base_url", "api_key", "api_mode"):
+                if _mr.get(_k):
+                    call_kwargs[_k] = _mr[_k]
         if self.model:
             call_kwargs.setdefault("main_runtime", {
                 "model": self.model, "provider": self.provider or "", "base_url": self.base_url or "",
