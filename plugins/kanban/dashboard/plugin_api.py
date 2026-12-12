@@ -465,7 +465,7 @@ class CreateTaskBody(BaseModel):
     workspace_kind: Optional[str] = None  # None = scratch, or the board project's worktree when scoped
     workspace_path: Optional[str] = None
     parents: list[str] = Field(default_factory=list)
-    triage: bool = False
+    triage: Optional[bool] = None  # None = client omitted -> kanban.default_to_triage
     idempotency_key: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     skills: Optional[list[str]] = None
@@ -481,8 +481,16 @@ class CreateTaskBody(BaseModel):
 def create_task(payload: CreateTaskBody, request: Request, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
         # CreateTaskBody field names match create_task's keyword parameters.
+        data = payload.model_dump()
+        if data.get("triage") is None:
+            # Client omitted `triage` (e.g. the mobile console): fall back to
+            # kanban.default_to_triage so new cards can park in triage instead
+            # of going straight to ready -> dispatcher -> running.
+            data["triage"] = bool(
+                (_load_config_or_empty().get("kanban") or {}).get("default_to_triage", False)
+            )
         task_id = kanban_db.create_task(conn, created_by=_dashboard_author(request), board=board,
-                                        **payload.model_dump())
+                                        **data)
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             task, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
@@ -1300,25 +1308,244 @@ def get_assignees(board: Optional[str] = Query(None)):
         return {"assignees": kanban_db.known_assignees(conn)}
 
 
+_SESSION_LINE_RE = re.compile(r"^Session:\s*(local-[0-9a-f]{16,})", re.MULTILINE)
+_LIVE_TRANSCRIPT_MAX_MESSAGES = 120
+_LIVE_TRANSCRIPT_MAX_CHARS = 60_000
+
+
+def _worker_transcript_text(task_id: str, assignee: Optional[str], board: Optional[str] = None) -> tuple[str, Optional[str]]:
+    """Render the worker's session transcript from its profile ``state.db``.
+
+    Since v0.22.5 the dispatcher no longer runs the agent as a subprocess: the
+    on-disk worker log only carries ``Session: <id>`` lines (one per attempt)
+    plus the exit trailer, while the live conversation sits in the worker
+    profile's session store. Returns ``(text, session_id)``.
+    """
+    if not assignee:
+        return "", None
+    try:
+        log_text = kanban_db.read_worker_log(task_id, board=board) or ""
+    except Exception:
+        log_text = ""
+    sessions = _SESSION_LINE_RE.findall(log_text)
+    if not sessions:
+        return "", None
+    home = Path.home() / ".hermes"
+    candidates = [home / "profiles" / assignee / "state.db", home / "state.db"]
+    db_path = next((p for p in candidates if p.exists()), None)
+    if db_path is None:
+        return "", sessions[-1]
+    # Walk the attempts newest-first: the last ``Session:`` line often belongs to a
+    # spawn that the owner refused (gateway disconnected / draining) and therefore
+    # has zero messages. Falling back to the newest attempt that actually has a
+    # transcript keeps the pane useful instead of showing the bare skeleton.
+    tried: list[str] = []
+    rows: list = []
+    session_id = sessions[-1]
+    empty_newer: list[str] = []
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+            for candidate in reversed(sessions):
+                if candidate in tried:
+                    continue
+                tried.append(candidate)
+                rows = conn.execute(
+                    "SELECT role, tool_name, content, tool_calls, timestamp FROM messages "
+                    "WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                    (candidate, _LIVE_TRANSCRIPT_MAX_MESSAGES),
+                ).fetchall()
+                if rows:
+                    session_id = candidate
+                    break
+                empty_newer.append(candidate)
+    except sqlite3.Error:
+        return "", session_id
+    if not rows:
+        return "", session_id
+    def _short(value, limit=160):
+        flat = " ".join(str(value).split())
+        return flat if len(flat) <= limit else flat[:limit] + " …"
+
+    def _indent(body, prefix="    "):
+        return "\n".join((prefix + ln).rstrip() for ln in body.splitlines())
+
+    def _render_calls(raw_calls):
+        """One ``▸ tool`` block per call, arguments decoded (no JSON escapes)."""
+        try:
+            calls = json.loads(raw_calls) if isinstance(raw_calls, str) else raw_calls
+        except (TypeError, ValueError):
+            return [_indent(_short(raw_calls, 400))]
+        if isinstance(calls, dict):
+            calls = [calls]
+        blocks = []
+        for call in calls or []:
+            call = call or {}
+            func = call.get("function") or {}
+            name = func.get("name") or call.get("name") or "?"
+            args = func.get("arguments", call.get("arguments"))
+            try:
+                args = json.loads(args) if isinstance(args, str) else args
+            except (TypeError, ValueError):
+                pass
+            main, extra = None, ""
+            if isinstance(args, dict):
+                args = dict(args)
+                for key in ("command", "cmd", "file_path", "path", "query", "url",
+                            "goal", "body", "content", "code", "task_id", "reason"):
+                    val = args.pop(key, None)
+                    if isinstance(val, str) and val.strip():
+                        main = val
+                        break
+                extra = ", ".join(
+                    f"{k}={_short(v, 60)}" for k, v in args.items()
+                    if not isinstance(v, (dict, list)))
+            elif args is not None:
+                main = str(args)
+            block = [f"▸ {name}" + (f"  ({extra})" if extra else "")]
+            if main:
+                block.append(_indent(main.strip()))
+            blocks.append("\n".join(block))
+        return blocks
+
+    def _render_result(text):
+        """Tool result: JSON wrappers dropped, payload kept with real newlines."""
+        body, extra = text, ""
+        try:
+            obj = json.loads(text)
+        except (TypeError, ValueError):
+            obj = None
+        if isinstance(obj, dict):
+            flags = " ".join(
+                f"{k}={_short(v, 40)}" for k, v in obj.items()
+                if k in ("exit_code", "rc", "success", "ok", "status", "truncated")
+                and not isinstance(v, (dict, list)))
+            payload = None
+            for key in ("output", "stdout", "diff", "result", "content", "text", "error"):
+                if isinstance(obj.get(key), str) and obj[key].strip():
+                    payload = obj[key]
+                    break
+            err = obj.get("error")
+            if isinstance(err, str) and err.strip() and err is not payload:
+                flags = (flags + f"  error={_short(err, 120)}").strip()
+            if payload is None:
+                payload = json.dumps({k: v for k, v in obj.items()
+                                      if k not in ("output", "stdout", "diff", "content", "text")},
+                                     ensure_ascii=False)
+            body, extra = payload, flags
+        body = body.replace("\r", "").rstrip()
+        lines = body.splitlines()
+        if len(lines) > 40:
+            body = "\n".join(lines[:40])
+            extra = (extra + f"  (+{len(lines) - 40} righe)").strip()
+        elif len(body) > 2000:
+            body = body[:2000] + " …"
+        return body, extra
+
+    turns = []
+    for role, tool_name, content, tool_calls, ts in reversed(rows):
+        try:
+            stamp = time.strftime("%H:%M:%S", time.localtime(float(ts)))
+        except (TypeError, ValueError):
+            stamp = "--:--:--"
+        role_l = (role or "").lower()
+        raw = (content or "").strip()
+        if tool_name:
+            body, extra = _render_result(raw)
+            head = f"[{stamp}] ◂ {tool_name}" + (f"  {extra}" if extra else "")
+            turns.append(head + ("\n" + _indent(body) if body else ""))
+        elif role_l == "user":
+            flat = raw.upper()
+            if "COMPACTION" in flat or "REFERENCE ONLY" in flat:
+                turns.append(f"[{stamp}] ● user · nota di compattazione del contesto "
+                             f"({len(raw)} caratteri, testo omesso)")
+            else:
+                turns.append(f"[{stamp}] ● user\n" + _indent(_short(raw, 600)))
+        elif tool_calls:
+            head = f"[{stamp}] ◆ assistant" + (f" — {_short(raw, 140)}" if raw else "")
+            turns.append(head + "\n" + "\n".join(_render_calls(tool_calls)))
+        elif raw:
+            cut = raw if len(raw) <= 1200 else raw[:1200] + " …"
+            turns.append(f"[{stamp}] ◆ assistant\n" + _indent(cut))
+        else:
+            turns.append(f"[{stamp}] · {role_l or '?'} (vuoto)")
+    bar = "═" * 72
+    stale_note = (
+        f" ⚠ {len(empty_newer)} tentativ{'o' if len(empty_newer) == 1 else 'i'} più recente/i senza "
+        f"messaggi (spawn rifiutato: gateway disconnesso/draining) — mostro l'ultimo con contenuto\n"
+        if empty_newer else ""
+    )
+    header = (
+        f"{bar}\n"
+        f" LIVE TRANSCRIPT · task {task_id} · profilo {assignee}\n"
+        f" sessione {session_id}\n"
+        f" {len(rows)} messaggi · {db_path.name}\n"
+        f"{stale_note}"
+        f" ▸ = tool chiamato   ◂ = risultato   ◆ = agente   ● = utente\n"
+        f" (il file log su disco tiene solo le righe Session/exit: il contenuto vero "
+        f"è questo)\n"
+        f"{bar}\n\n"
+    )
+    text = header + "\n\n".join(turns)
+    if len(text) > _LIVE_TRANSCRIPT_MAX_CHARS:
+        keep = _LIVE_TRANSCRIPT_MAX_CHARS - len(header) - 40
+        text = header + "…[parte iniziale omessa]…\n" + text[-keep:]
+    return text, session_id
+
+
 @router.get("/tasks/{task_id}/log")
 def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_000), board: Optional[str] = Query(None)):
     """Worker stdout/stderr log. ``tail`` caps the response bytes; 404 if the
-    task never spawned. On-disk log rotates at 2 MiB with one ``.log.1`` kept."""
+    task never spawned. On-disk log rotates at 2 MiB with one ``.log.1`` kept.
+
+    When the on-disk log is only the sparse ``Session:``/exit skeleton (normal
+    since the owner/gateway dispatch model), the live session transcript is
+    appended so the dashboard drawer shows what the worker is actually doing."""
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
+        task = kanban_db.get_task(conn, task_id)
     content = kanban_db.read_worker_log(task_id, tail_bytes=tail, board=board)
     log_path = kanban_db.worker_log_path(task_id, board=board)
     size = log_path.stat().st_size if log_path.exists() else 0
+    body = content or ""
+    transcript, session_id = "", None
+    # No heuristic gate: whenever a session transcript exists it is appended, so the
+    # drawer never stops at the bare ``Session:``/exit skeleton.
+    transcript, session_id = _worker_transcript_text(task_id, getattr(task, "assignee", None), board)
+    if transcript:
+        raw_log = body.strip()
+        parts = []
+        if raw_log:
+            parts.append(f"── file log su disco ({len(raw_log)} B — solo righe Session/exit, "
+                         f"i log veri sono qui sotto) ──\n{raw_log}")
+        parts.append(transcript)
+        body = "\n\n".join(parts) + "\n"
     return {
         "task_id": task_id, "path": str(log_path), "exists": content is not None,
-        "size_bytes": size, "content": content or "", "truncated": bool(tail and size > tail)}
+        "size_bytes": size, "content": body, "truncated": bool(tail and size > tail),
+        "session_id": session_id, "live_transcript": bool(transcript)}
 
 
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
-    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick.
+
+    Mirrors the gateway tick's concurrency caps (per-profile / per-model) so a
+    manual nudge can never spawn past a cap the scheduled tick would respect —
+    notably the per-model KV-slot guard.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        _kcfg = (load_config_readonly() or {}).get("kanban", {}) or {}
+    except Exception:
+        _kcfg = {}
     with _board_conn(board) as (board, conn):
-        result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
+        result = kbd.dispatch_once(
+            conn, dry_run=dry_run, max_spawn=max_n, board=board,
+            max_in_progress_per_profile=kbd._positive_int(
+                _kcfg.get("max_in_progress_per_profile"), None),
+            max_in_progress_per_model=kbd._positive_int(
+                _kcfg.get("max_in_progress_per_model"), None),
+        )
         try:
             return asdict(result)  # DispatchResult is a dataclass
         except TypeError:

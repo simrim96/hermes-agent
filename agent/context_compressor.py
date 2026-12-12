@@ -1992,8 +1992,10 @@ def _memory_provider_section(memory_context: str) -> str:
 _SECTION_INSTRUCTIONS: dict[bool, dict[str, str]] = {
     True: {
         "language": (
-            "Write the summary in the language of the user's own messages (not assistant replies, earlier "
-            "summaries, or tool output) — do not translate or switch to English. "
+            "Write the summary in telegraphic English: nominal phrases, no articles or "
+            "filler words. Preserve verbatim — never translate or paraphrase: identifiers, "
+            "file paths, commands, user decisions, and negative constraints (e.g. 'do not "
+            "touch X'). "
         ),
         "historical_task": """[THE SINGLE MOST IMPORTANT FIELD. Identify the user's most recent unfulfilled
 input precisely, but summarize it in your own words rather than copying long
@@ -2033,8 +2035,10 @@ If no outstanding task exists, write "None."]""",
     },
     False: {
         "language": (
-            "This session contains no user-authored turns. Write the summary in the dominant natural language of "
-            "the source turns being summarized. Do not translate, invent a user, or attribute any request to a user. "
+            "This session contains no user-authored turns. Write the summary in telegraphic English: "
+            "nominal phrases, no articles or filler words. Preserve verbatim — never translate or "
+            "paraphrase: identifiers, file paths, commands, and negative constraints (e.g. 'do not touch "
+            "X'). Do not invent a user, or attribute any request to a user. "
         ),
         "historical_task": f"""[NO user-authored turn exists in this session. Write exactly:
 {_NO_USER_TASK_SENTINEL}

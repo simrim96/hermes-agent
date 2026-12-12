@@ -294,8 +294,12 @@ class CompressionFacadeMixin:
                 with bind_session_data_use(data_use_requirement(target)):
                     return compress_context(
                         self, target, system_message,
-                        approx_tokens=approx_tokens, task_id=task_id, focus_topic=focus_topic, force=force,
-                        bypass_cooldown=bypass_cooldown or same_turn_fallback_recovery,
+                        approx_tokens=approx_tokens, task_id=task_id, focus_topic=focus_topic,
+                        # LOCAL PATCH (simrim96): cooldown is a transient guard (60-900s). Post-tool preflight
+                        # MUST bypass it or a single cooldown starves the overflow gate → provider 400 loop
+                        # (seen 2026-11-12 kanban coder workers, threshold 0.35 @131k).
+                        force=force or (trigger == "post_tool"),
+                        bypass_cooldown=bypass_cooldown or same_turn_fallback_recovery or (trigger == "post_tool"),
                         defer_context_engine_notification=(defer_context_engine_notification), commit_fence=fence,
                         verbatim_tail=verbatim_tail, trigger=trigger, snapshot_is_current=snapshot_is_current,
                         overflow_reason=overflow_reason,

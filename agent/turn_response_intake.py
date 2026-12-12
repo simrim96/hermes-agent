@@ -189,6 +189,17 @@ def normalize_model_response(
     if assistant_message.content is not None and not isinstance(assistant_message.content, str):
         assistant_message.content = _coerce_content_text(assistant_message.content)
 
+    # Local patch: Qwen-native XML tool calls in content → real tool calls; strip stray CJK.
+    try:
+        from agent.local_output_guard import postprocess_assistant_message
+
+        postprocess_assistant_message(agent, assistant_message)
+        _patched_finish = getattr(assistant_message, "finish_reason", None)
+        if _patched_finish:
+            finish_reason = _patched_finish
+    except Exception:
+        logger.debug("local_output_guard postprocess failed", exc_info=True)
+
     # Agent-as-provider projection: splice the provider-agent's own tool work in as
     # call/result rows before this turn's assistant message; no-op for ordinary providers.
     splice_provider_projection(agent, response, messages)
@@ -201,7 +212,7 @@ def normalize_model_response(
     from hermes_cli.observability.shared_metrics_harness import record_reply_content
     record_reply_content(agent, response, assistant_message)
 
-    content = assistant_message.content
+    content = assistant_message.content or ""
     if content and not agent.quiet_mode:
         if agent.verbose_logging:
             agent._vprint(f"{agent.log_prefix}🤖 Assistant: {content}")

@@ -2325,13 +2325,29 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+        pid = _opt_int(row["worker_pid"])
+        if not pid:
+            # Owner-admitted (gateway) spawns record the PID on the run row only;
+            # without this fallback a live worker is reclaimed as stale_lock and
+            # a duplicate spawns beside it (ghost running rows pile up).
+            _rrow = conn.execute(
+                "SELECT worker_pid, worker_started_at FROM task_runs "
+                "WHERE task_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if _rrow is not None:
+                pid = _opt_int(_rrow["worker_pid"])
+                started_at = started_at or _rrow["worker_started_at"]
+        if not pid and host_local:
+            # Last resort: the claimer id is host:pid — parse it.
+            pid = _opt_int(str(row["claim_lock"]).rsplit(":", 1)[-1])
+        if (host_local and pid and _worker_alive(pid, started_at)
                 and not heartbeat_stale):
             _extend_live_stale_claim(conn, row, now)
             continue
 
         termination = _terminate_reclaimed_worker(
-            row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
+            pid, row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
         )
         # A live worker of ours must keep its claim (else a duplicate spawns beside it).
         if _worker_survived_termination(termination):
@@ -3846,7 +3862,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_prior_attempts(lines, conn, task_id, now)
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
-    _ctx_comments(lines, list_comments(conn, task_id), now)
+    _ctx_comments(lines, task_id, list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 
 

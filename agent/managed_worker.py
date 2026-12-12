@@ -451,6 +451,8 @@ def execute(frame, channel, controls_in=None):
                 # execution (agent/runtime_session_child.py) and retires with it.
                 enabled_toolsets=list(policy.toolsets), max_iterations=policy.max_turns,
                 reasoning_config=policy.reasoning_config,
+                # local patch: per-turn output cap from profile model.max_tokens (None = uncapped)
+                max_tokens=(policy.config().get('model') or {}).get('max_tokens'),
                 # ``tool`` / ``oneshot`` are storage labels for a CLI-surface agent (session_policy.SURFACES).
                 platform=policy.platform if policy.source in ('tool', 'oneshot') else policy.source,
                 gateway_session_key=frame['route'], user_id=frame['user_id'], chat_id=frame['chat_id'],

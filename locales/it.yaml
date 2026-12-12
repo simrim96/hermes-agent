@@ -264,6 +264,7 @@ gateway:
       blocked: "⏸ {head} bloccato{reason}"
       crashed: "✖ {head} — il suo worker si è arrestato in modo imprevisto; verrà ritentato automaticamente."
       status: "🔄 {head} → {status}"
+      claimed: "▶ {head} preso in carico — {title}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "
       head: "{board_tag}{assignee_tag}Kanban {task_id}"
