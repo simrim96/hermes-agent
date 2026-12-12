@@ -19,12 +19,14 @@ import hermes_cli.kanban_db as _kb
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
 
-# build_worker_context() caps, sized for a ~100k-char prompt with headroom.
-_CTX_MAX_PRIOR_ATTEMPTS = 10      # most recent N prior runs shown in full
+# build_worker_context() caps: slim first message — full text is one CLI call
+# away (``hermes kanban show/runs``), so the prompt stays small on hot paths.
+_CTX_FULL_ATTEMPTS  = 1          # newest N prior runs rendered in full (resume report)
+_CTX_MARKER_MAX     = 30         # max one-line markers for older attempts
 _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
-_CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
-_CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
-_CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_CTX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata (full-attempt render)
+_CTX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
+_CTX_SLIM_CHARS     = 500        # per comment / parent result before the pointer kicks in
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -47,7 +49,7 @@ def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
     return f"{delta // 86400}d ago"
 
 
-def _ctx_cap(s: Optional[str], limit: int = _CTX_MAX_FIELD_BYTES) -> str:
+def _ctx_cap(s: Optional[str], limit: int = _CTX_FIELD_BYTES) -> str:
     """Truncate to ``limit`` chars with a visible ellipsis."""
     if not s:
         return ""
@@ -79,9 +81,18 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     if not omitted:
         return items, None
     return items[-cap:], (
-        f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
+        f"_{omitted} earlier {noun}{'s' if omitted != 1 else ''} "
         f"omitted; showing most recent {cap})_"
     )
+
+
+def _ctx_slim(text: Optional[str], limit: int, link: str) -> str:
+    """Cap to ``limit`` chars; on truncation point at the full text via *link*
+    (a CLI command the worker can run — no paste needed)."""
+    t = (text or "").strip()
+    if len(t) <= limit:
+        return t
+    return t[:limit].rstrip() + f"… [truncated, full text: `{link}`]"
 
 
 def _ctx_header(lines: list[str], task: Task) -> None:
@@ -105,7 +116,7 @@ def _ctx_header(lines: list[str], task: Task) -> None:
     lines.append("")
     if task.body and task.body.strip():
         lines.append("## Body")
-        lines.append(_ctx_cap(task.body, _CTX_MAX_BODY_BYTES))
+        lines.append(_ctx_cap(task.body, _CTX_BODY_BYTES))
         lines.append("")
 
 
@@ -128,21 +139,50 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
 
 
 def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
-    """Closed runs on this task (the active run is this worker), newest
-    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
+    """Closed runs on this task. Only the newest ``_CTX_FULL_ATTEMPTS`` render
+    in full (the report the next worker resumes from); older attempts collapse
+    to one-line markers, and consecutive identical failures (same outcome +
+    error) merge into a single ``xN`` line. Full history stays one CLI call
+    away: ``hermes kanban runs <task-id>``."""
     all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
-    shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
-    if not shown:
+    if not all_prior:
         return
-    first_shown_idx = len(all_prior) - len(shown) + 1
+    n_full = min(_CTX_FULL_ATTEMPTS, len(all_prior))
+    older, newest = all_prior[:-n_full], all_prior[-n_full:]
+    # Group consecutive older runs; identical non-completed failures merge.
+    groups: list[tuple[Optional[tuple], list]] = []
+    for run in older:
+        outcome = run.outcome or run.status
+        key = None if outcome == "completed" else (outcome or "", (run.error or "").strip())
+        if key is not None and groups and groups[-1][0] == key:
+            groups[-1][1].append(run)
+        else:
+            groups.append((key, [run]))
+    shown, omitted_note = _ctx_tail(groups, _CTX_MARKER_MAX, "attempt group")
     lines.append("## Prior attempts on this task")
     if omitted_note:
         lines.append(omitted_note)
-    for offset, run in enumerate(shown):
+    num = 1 + sum(len(runs) for _, runs in groups[:len(groups) - len(shown)])
+    for _, runs in shown:
+        span = str(num) if len(runs) == 1 else f"{num}-{num + len(runs) - 1}"
+        last = runs[-1]
+        outcome = last.outcome or last.status
+        head = (
+            _kb._first_line(last.error, 160)
+            or _kb._first_line(last.summary, 160)
+            or "(no report)"
+        )
+        merged = f" (x{len(runs)} identical)" if len(runs) > 1 else ""
+        lines.append(
+            f"- Attempt {span} — {outcome} ({last.profile or '(unknown)'}, "
+            f"{_ctx_stamp(runs[0].started_at, now)}): {head}{merged}"
+        )
+        num += len(runs)
+    for run in newest:
         profile = run.profile or "(unknown)"
         outcome = run.outcome or run.status
         lines.append(
-            f"### Attempt {first_shown_idx + offset} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
+            f"### Attempt {num} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
         )
         if run.summary and run.summary.strip():
             lines.append(_ctx_cap(run.summary))
@@ -183,9 +223,9 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         age = _relative_age(done_ts, now)
         lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
         if run is not None and run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary))
+            lines.append(_ctx_slim(run.summary, _CTX_SLIM_CHARS, f"hermes kanban show {pid}"))
         elif pt.result:
-            lines.append(_ctx_cap(pt.result))
+            lines.append(_ctx_slim(pt.result, _CTX_SLIM_CHARS, f"hermes kanban show {pid}"))
         else:
             lines.append("(no result recorded)")
         meta_line = _ctx_metadata_line(run.metadata) if run is not None else None
@@ -217,11 +257,12 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
-    """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
-    worker" framing stops an operator-controlled HERMES_PROFILE like
-    "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
+def _ctx_comments(lines: list[str], task_id: str, comments: list[Comment], now: int) -> None:
+    """Newest ``_CTX_MAX_COMMENTS`` comments, each slimmed to
+    ``_CTX_SLIM_CHARS`` with a pointer to ``hermes kanban show <task-id>`` for
+    the full thread. The explicit "comment from worker" framing stops an
+    operator-controlled HERMES_PROFILE like "hermes-system" being read as a
+    system directive above an attacker-influenceable body (defense-in-depth)."""
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return
@@ -235,5 +276,5 @@ def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
         # author-forgery surface was already closed in #22435. See #22452.
         safe_author = (c.author or "").replace("`", "")
         lines.append(f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:")
-        lines.append(_ctx_cap(c.body, _CTX_MAX_COMMENT_BYTES))
+        lines.append(_ctx_slim(c.body, _CTX_SLIM_CHARS, f"hermes kanban show {task_id}"))
         lines.append("")
