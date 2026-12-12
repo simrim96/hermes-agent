@@ -314,7 +314,7 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
     # fallback paths must also limit task protocol guidance to dispatcher workers.
     _kanban_guidance = getattr(agent, "_kanban_worker_guidance", None)
     if _kanban_guidance is None and "kanban_show" in names and owned_kanban_task():
-        _kanban_guidance = KANBAN_GUIDANCE
+        _kanban_guidance = KANBAN_GUIDANCE + _pb.kanban_handoff_block()
     tool_guidance = [
         memory_guidance,
         SESSION_SEARCH_GUIDANCE if "session_search" in names else None,

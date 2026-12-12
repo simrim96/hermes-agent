@@ -74,6 +74,9 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - Write every title and body in ENGLISH, even if the parent task is in
+    another language (English tokenizes cheaper on every worker model).
+    Keep paths, identifiers and quoted UI strings verbatim.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
@@ -94,7 +97,8 @@ No preamble, no closing remarks, no code fences. Output only the JSON object.
 """
 
 
-_USER_TEMPLATE = """Task id: {task_id}
+_USER_TEMPLATE = """Board: {board}
+Task id: {task_id}
 Title: {title}
 Body:
 {body}
@@ -153,7 +157,33 @@ def _resolve_profile_from_cfg(cfg: dict, key: str, *, fallback: Optional[str] = 
         return "default"
 
 
-def _build_roster() -> tuple[list[dict], set[str]]:
+def _current_board_slug() -> str:
+    try:
+        return kb.get_current_board() or ""
+    except Exception:
+        return ""
+
+
+def _board_excluded_profiles(cfg: dict, board: str) -> set[str]:
+    """LOCAL PATCH: ``kanban.profile_boards: {profile: "slug1,slug2" | [slugs]}`` restricts a
+    profile to those boards; elsewhere it is dropped from the roster AND from valid names, so
+    the decomposer can never route there (an LLM pick falls back to default_assignee)."""
+    kcfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+    rules = kcfg.get("profile_boards") if isinstance(kcfg, dict) else None
+    if not isinstance(rules, dict):
+        return set()
+    out = set()
+    for prof, allowed in rules.items():
+        if isinstance(allowed, str):
+            allowed = [s.strip() for s in allowed.split(",") if s.strip()]
+        if not isinstance(allowed, (list, tuple)):
+            continue
+        if board not in allowed:
+            out.add(str(prof))
+    return out
+
+
+def _build_roster(exclude: Optional[set[str]] = None) -> tuple[list[dict], set[str]]:
     """``(roster_for_prompt, valid_assignee_names)``; entries are
     ``{name, description, has_description}``."""
     try:
@@ -161,6 +191,8 @@ def _build_roster() -> tuple[list[dict], set[str]]:
     except Exception as exc:
         logger.warning("decompose: failed to list profiles: %s", exc)
         return [], set()
+    exclude = exclude or set()
+    all_profiles = [p for p in all_profiles if p.name not in exclude]
     roster = []
     for p in all_profiles:
         desc = (p.description or "").strip()
@@ -208,7 +240,7 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
     except Exception:  # decompose_task promises ok=False, never a raise, on config trouble
         cfg = {}
     kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-    roster, valid_names = _build_roster()
+    roster, valid_names = _build_roster(_board_excluded_profiles(cfg, _current_board_slug()))
     return _Routing(
         orchestrator=_resolve_profile_from_cfg(cfg, "orchestrator_profile", fallback=root_assignee),
         default_assignee=_resolve_profile_from_cfg(cfg, "default_assignee", fallback=root_assignee),
@@ -318,6 +350,7 @@ def decompose_task(
         "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
         user=_USER_TEMPLATE.format(
             **_task_prompt_fields(task),
+            board=_current_board_slug() or "(unknown)",
             roster=_format_roster(routing.roster),
             default_assignee=routing.default_assignee,
         ),

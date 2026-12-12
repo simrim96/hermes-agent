@@ -55,6 +55,31 @@ _SERVER_OOM_SCORE_ADJ = 200
 # systemd has no property for this on scopes (``OOMScoreAdjust=`` is refused), and a ``sh -c``
 # prefix is not transparent: dash drops variables such as exported bash functions.
 _OOM_PREFERENCE_PREFIX: list[str] = []
+# PR #1 resource controls; the probe disables them on older systemd versions.
+_SYSTEMD_SCOPE_MEM_PROPS = True
+_DEFAULT_WORKER_SWAP_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _worker_slice() -> str:
+    """Slice hosting gateway and workers; its cap bounds their combined memory."""
+    return os.getenv("HERMES_WORKER_SLICE", "hermes-workers.slice").strip() or "hermes-workers.slice"
+
+
+def _worker_swap_max_bytes() -> int:
+    """Worker swap cap (``TERMINAL_LOCAL_SWAP_MAX_MB``, default 512 MiB)."""
+    override = os.getenv("TERMINAL_LOCAL_SWAP_MAX_MB", "").strip()
+    if override:
+        try:
+            parsed = int(override) * 1024 * 1024
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            return parsed
+        logger.warning(
+            "Ignoring invalid TERMINAL_LOCAL_SWAP_MAX_MB=%r; expected a non-negative integer MiB",
+            override,
+        )
+    return _DEFAULT_WORKER_SWAP_MAX_BYTES
 
 
 def drop_inherited_oom_preference() -> None:
@@ -145,10 +170,20 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    memory_max_bytes = _worker_memory_max_bytes()
+    limit = ["--property", f"MemoryMax={memory_max_bytes}"] if memory_max else []
+    mem_props = (
+        [
+            "--property", f"MemoryHigh={memory_max_bytes}",
+            "--property", f"MemorySwapMax={_worker_swap_max_bytes()}",
+        ]
+        if memory_max and _SYSTEMD_SCOPE_MEM_PROPS
+        else []
+    )
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        "--property", "MemoryAccounting=yes", *limit,
+        "--slice", _worker_slice(),
+        "--property", "MemoryAccounting=yes", *limit, *mem_props,
         "--", *argv,
     ]
 
@@ -225,7 +260,8 @@ def _systemd_run_user_scope_available() -> bool:
 
     Use ``/bin/sh`` and its builtins only: NixOS provides ``/bin/sh`` but not ``/bin/true``
     (#105365), regardless of the gateway service's PATH."""
-    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT, _SYSTEMD_RUN_NO_EXPAND, _OOM_PREFERENCE_PREFIX
+    global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT, _SYSTEMD_RUN_NO_EXPAND
+    global _OOM_PREFERENCE_PREFIX, _SYSTEMD_SCOPE_MEM_PROPS
     verdict = _systemd_scope_cached()
     if verdict is not None:
         return verdict
@@ -246,7 +282,7 @@ def _systemd_run_user_scope_available() -> bool:
                     probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
                     choom = shutil.which("choom")
                     prefix = [choom, "-n", str(_CHILD_OOM_SCORE_ADJ), "--"] if choom else []
-                    for _attempt in range(2):
+                    for _attempt in range(3):
                         result = subprocess.run(
                             # Exits 0 even when choom fails, so that cannot cost the scope; stdout is the
                             # score a command started through the prefix really got.
@@ -258,11 +294,20 @@ def _systemd_run_user_scope_available() -> bool:
                             env=systemd_user_bus_env(),
                             check=False,
                         )
-                        if not (result.returncode and _SYSTEMD_RUN_NO_EXPAND
-                                and b"expand-environment" in (result.stderr or b"")):
+                        stderr = result.stderr or b""
+                        if not result.returncode:
                             break
-                        # systemd < 254 rejects the option: drop it and probe again.
-                        _SYSTEMD_RUN_NO_EXPAND = False
+                        if _SYSTEMD_RUN_NO_EXPAND and b"expand-environment" in stderr:
+                            # systemd < 254 rejects the option: drop it and probe again.
+                            _SYSTEMD_RUN_NO_EXPAND = False
+                            continue
+                        if _SYSTEMD_SCOPE_MEM_PROPS and (
+                            b"MemoryHigh" in stderr or b"MemorySwapMax" in stderr
+                        ):
+                            # Older systemd rejects PR #1's extra resource controls.
+                            _SYSTEMD_SCOPE_MEM_PROPS = False
+                            continue
+                        break
                     available = result.returncode == 0
                     raised = (result.stdout or b"").strip() == str(_CHILD_OOM_SCORE_ADJ).encode()
                     _OOM_PREFERENCE_PREFIX = prefix if available and raised else []

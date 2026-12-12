@@ -2312,13 +2312,26 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+        pid = _opt_int(row["worker_pid"])
+        if not pid:
+            # Owner-admitted (gateway) spawns record the PID on the run row only;
+            # without this fallback a live worker is reclaimed as stale_lock and
+            # a duplicate spawns beside it (ghost running rows pile up).
+            _rrow = conn.execute(
+                "SELECT worker_pid, worker_started_at FROM task_runs "
+                "WHERE task_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if _rrow is not None:
+                pid = _opt_int(_rrow["worker_pid"])
+                started_at = started_at or _rrow["worker_started_at"]
+        if (host_local and pid and _worker_alive(pid, started_at)
                 and not heartbeat_stale):
-            _extend_live_stale_claim(conn, row, now)
+            _extend_live_stale_claim(conn, row, now, pid)
             continue
 
         termination = _terminate_reclaimed_worker(
-            row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
+            pid, row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
         )
         # A live worker of ours must keep its claim (else a duplicate spawns beside it).
         if _worker_survived_termination(termination):
@@ -2391,7 +2404,9 @@ def _record_reclaim(
     return run_id
 
 
-def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
+def _extend_live_stale_claim(
+    conn: sqlite3.Connection, row: sqlite3.Row, now: int, worker_pid: int
+) -> None:
     """TTL-expired claim whose host-local worker is alive: extend instead of
     reclaiming (``claim_extended`` event). CAS on the same expired lock so a
     concurrent reclaimer wins cleanly."""
@@ -2411,7 +2426,7 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
             conn, row["id"], "claim_extended",
             {
                 "reason": "pid_alive",
-                "worker_pid": int(row["worker_pid"]),
+                "worker_pid": worker_pid,
                 "claim_lock": row["claim_lock"],
                 "claim_expires_was": _to_epoch(row["claim_expires"]),
                 "claim_expires_now": new_expires,
@@ -3813,17 +3828,16 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bool = False) -> str:
-    """Everything a worker should read about its task: header, body,
-    attachments, prior attempts, done-parent handoffs, the assignee's recent
-    work, comments. Lists are tail-capped. Fields are whole unless the result is
-    over the tool-result limit, or *compact* is asked for; then each is char-capped (``_CTX_MAX_*``) and
-    says how to read the rest."""
+def build_worker_context(
+    conn: sqlite3.Connection, task_id: str, *, compact: bool = False, slim: bool = False
+) -> str:
+    """Everything a worker should read about its task. Default keeps upstream
+    full/compact behavior; ``slim=True`` enables PR #1's capped worker context."""
     task = get_task(conn, task_id)
     if not task:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import render_worker_context
-    return render_worker_context(conn, task, compact=compact)
+    return render_worker_context(conn, task, compact=compact, slim=slim)
 
 
 # --- Stats + SLA helpers ---

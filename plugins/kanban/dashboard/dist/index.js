@@ -4279,8 +4279,10 @@
   function WorkerLogSection(props) {
     const { t } = useI18n();
     const [state, setState] = useState({ loading: false, data: null, err: null });
-    const load = useCallback(function () {
-      setState({ loading: true, data: null, err: null });
+    const preRef = useRef(null);
+    const stickRef = useRef(true);
+    const load = useCallback(function (silent) {
+      if (!silent || silent.type) { setState({ loading: true, data: null, err: null }); }
       SDK.fetchJSON(withBoard(`${API}/tasks/${encodeURIComponent(props.taskId)}/log?tail=100000`, props.boardSlug))
         .then(function (d) { setState({ loading: false, data: d, err: null }); })
         .catch(function (e) { setState({ loading: false, data: null, err: String(e.message || e) }); });
@@ -4289,6 +4291,20 @@
     // Auto-load when the section mounts; the user opened the drawer so the
     // cost is one small HTTP round-trip.
     useEffect(function () { load(); }, [load]);
+
+    // Live follow: worker logs are append-only, so re-poll silently while the
+    // section stays mounted (8 s) — otherwise the pane freezes on the snapshot
+    // taken when the drawer was opened.
+    useEffect(function () {
+      const id = setInterval(function () { load(true); }, 8000);
+      return function () { clearInterval(id); };
+    }, [load]);
+
+    // Keep the pane pinned to the newest line unless the user scrolled up.
+    useEffect(function () {
+      const el = preRef.current;
+      if (el && stickRef.current) { el.scrollTop = el.scrollHeight; }
+    }, [state.data]);
 
     const data = state.data;
     let body;
@@ -4302,8 +4318,14 @@
         tx(t, "noWorkerLog",
           "— no worker log yet (task hasn't spawned or log was rotated away) —"));
     } else {
-      body = h("pre", { className: "hermes-kanban-pre hermes-kanban-log" },
-        data.content || "(empty)");
+      body = h("pre", {
+        ref: preRef,
+        className: "hermes-kanban-pre hermes-kanban-log",
+        onScroll: function (e) {
+          const el = e.currentTarget;
+          stickRef.current = (el.scrollHeight - el.scrollTop - el.clientHeight) < 60;
+        },
+      }, data.content || "(empty)");
     }
 
     return h("div", { className: "hermes-kanban-section" },

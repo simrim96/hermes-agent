@@ -19,13 +19,18 @@ import hermes_cli.kanban_db as _kb
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
 
-# render_worker_context() renders every field whole. Only a context over the tool-result limit is rendered
-# again with the per-field caps below, sized for a ~100k-char prompt with headroom.
+# Default rendering keeps fields whole until the complete context exceeds the
+# tool-result limit. PR #1's explicit slim mode caps fields and points to the CLI.
 _CTX_MAX_PRIOR_ATTEMPTS = 10      # most recent N prior runs shown in full
-_CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
-_CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
-_CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
-_CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_CTX_FULL_ATTEMPTS = 1            # slim mode: newest N prior runs rendered in full
+_CTX_MARKER_MAX = 30              # slim mode: max one-line markers for older attempts
+_CTX_MAX_COMMENTS = 30            # most recent N comments shown in full
+_CTX_MAX_FIELD_BYTES = 4 * 1024   # per summary/error/metadata/result
+_CTX_MAX_BODY_BYTES = 8 * 1024    # per task.body (opening post)
+_CTX_MAX_COMMENT_BYTES = 2 * 1024 # per comment
+_CTX_FIELD_BYTES = _CTX_MAX_FIELD_BYTES
+_CTX_BODY_BYTES = _CTX_MAX_BODY_BYTES
+_CTX_SLIM_CHARS = 500             # slim comments/parent results before a pointer
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -59,6 +64,16 @@ def _ctx_cap(s: Optional[str], task_id: str, capped: bool, limit: int = _CTX_MAX
     return s[:limit] + f'… [truncated, {len(s) - limit} chars omitted; kanban_show(task_id="{task_id}") has the full text]'
 
 
+def _ctx_cap_slim(s: Optional[str], limit: int = _CTX_FIELD_BYTES) -> str:
+    """PR #1 slim mode: always cap long fields with a visible ellipsis."""
+    if not s:
+        return ""
+    s = s.strip()
+    if len(s) <= limit:
+        return s
+    return s[:limit] + f"… [truncated, {len(s) - limit} chars omitted]"
+
+
 def _ctx_stamp(ts: int, now: int) -> str:
     """``YYYY-MM-DD HH:MM`` plus a relative age when one is available."""
     disp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
@@ -66,12 +81,13 @@ def _ctx_stamp(ts: int, now: int) -> str:
     return f"{disp}, {age}" if age else disp
 
 
-def _ctx_metadata_line(metadata: Any, task_id: str, capped: bool) -> Optional[str]:
+def _ctx_metadata_line(metadata: Any, task_id: str, capped: bool, *, slim: bool = False) -> Optional[str]:
     if not metadata:
         return None
     try:
         text = json.dumps(metadata, ensure_ascii=False, sort_keys=True)
-        return f"_metadata_: `{_ctx_cap(text, task_id, capped)}`"
+        value = _ctx_cap_slim(text) if slim else _ctx_cap(text, task_id, capped)
+        return f"_metadata_: `{value}`"
     except Exception:
         return None
 
@@ -87,7 +103,15 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     )
 
 
-def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
+def _ctx_slim(text: Optional[str], limit: int, link: str) -> str:
+    """Cap to ``limit`` chars; on truncation point at the full text via *link*."""
+    t = (text or "").strip()
+    if len(t) <= limit:
+        return t
+    return t[:limit].rstrip() + f"… [truncated, full text: `{link}`]"
+
+
+def _ctx_header(lines: list[str], task: Task, capped: bool, *, slim: bool = False) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
     lines.append("")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
@@ -108,7 +132,10 @@ def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
     lines.append("")
     if task.body and task.body.strip():
         lines.append("## Body")
-        lines.append(_ctx_cap(task.body, task.id, capped, _CTX_MAX_BODY_BYTES))
+        if slim:
+            lines.append(_ctx_cap_slim(task.body, _CTX_BODY_BYTES))
+        else:
+            lines.append(_ctx_cap(task.body, task.id, capped, _CTX_MAX_BODY_BYTES))
         lines.append("")
 
 
@@ -130,10 +157,66 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
     lines.append("")
 
 
-def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
-    """Closed runs on this task (the active run is this worker), newest
-    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
+def _ctx_prior_attempts(
+    lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool, *, slim: bool = False
+) -> None:
+    """Closed runs on this task. Default: newest ten in full. Slim: only the
+    newest run in full, with older consecutive failures grouped into markers."""
     all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
+    if not all_prior:
+        return
+
+    if slim:
+        n_full = min(_CTX_FULL_ATTEMPTS, len(all_prior))
+        if n_full:
+            older, newest = all_prior[:-n_full], all_prior[-n_full:]
+        else:
+            older, newest = all_prior, []
+        # Group consecutive older runs; identical non-completed failures merge.
+        groups: list[tuple[Optional[tuple], list]] = []
+        for run in older:
+            outcome = run.outcome or run.status
+            key = None if outcome == "completed" else (outcome or "", (run.error or "").strip())
+            if key is not None and groups and groups[-1][0] == key:
+                groups[-1][1].append(run)
+            else:
+                groups.append((key, [run]))
+        shown, omitted_note = _ctx_tail(groups, _CTX_MARKER_MAX, "attempt group")
+        lines.append("## Prior attempts on this task")
+        if omitted_note:
+            lines.append(omitted_note)
+        num = 1 + sum(len(runs) for _, runs in groups[:len(groups) - len(shown)])
+        for _, runs in shown:
+            span = str(num) if len(runs) == 1 else f"{num}-{num + len(runs) - 1}"
+            last = runs[-1]
+            outcome = last.outcome or last.status
+            head = (
+                _kb._first_line(last.error, 160)
+                or _kb._first_line(last.summary, 160)
+                or "(no report)"
+            )
+            merged = f" (x{len(runs)} identical)" if len(runs) > 1 else ""
+            lines.append(
+                f"- Attempt {span} — {outcome} ({last.profile or '(unknown)'}, "
+                f"{_ctx_stamp(runs[0].started_at, now)}): {head}{merged}"
+            )
+            num += len(runs)
+        for run in newest:
+            profile = run.profile or "(unknown)"
+            outcome = run.outcome or run.status
+            lines.append(
+                f"### Attempt {num} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
+            )
+            if run.summary and run.summary.strip():
+                lines.append(_ctx_cap_slim(run.summary))
+            if run.error and run.error.strip():
+                lines.append(f"_error_: {_ctx_cap_slim(run.error)}")
+            meta_line = _ctx_metadata_line(run.metadata, task_id, False, slim=True)
+            if meta_line:
+                lines.append(meta_line)
+            lines.append("")
+        return
+
     shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
     if not shown:
         return
@@ -157,10 +240,11 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
         lines.append("")
 
 
-def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool) -> None:
+def _ctx_parent_results(
+    lines: list[str], conn: sqlite3.Connection, task_id: str, now: int, capped: bool, *, slim: bool = False
+) -> None:
     """Done-parent handoffs: newest ``completed`` run's summary+metadata,
-    falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results."""
+    falling back to ``task.result`` for pre-runs-table data."""
     parent_rows = conn.execute(
         "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
     ).fetchall()
@@ -186,20 +270,28 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         age = _relative_age(done_ts, now)
         lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
         if run is not None and run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary, pid, capped))
+            value = run.summary
         elif pt.result:
-            lines.append(_ctx_cap(pt.result, pid, capped))
+            value = pt.result
+        else:
+            value = None
+        if value:
+            if slim:
+                lines.append(_ctx_slim(value, _CTX_SLIM_CHARS, f"hermes kanban show {pid}"))
+            else:
+                lines.append(_ctx_cap(value, pid, capped))
         else:
             lines.append("(no result recorded)")
-        meta_line = _ctx_metadata_line(run.metadata, pid, capped) if run is not None else None
+        meta_line = (
+            _ctx_metadata_line(run.metadata, pid, capped, slim=slim) if run is not None else None
+        )
         if meta_line:
             lines.append(meta_line)
         lines.append("")
 
 
 def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, now: int) -> None:
-    """The assignee's 5 most recent completed runs on OTHER tasks — implicit
-    role continuity without wiring anything into SOUL.md / MEMORY.md."""
+    """The assignee's 5 most recent completed runs on OTHER tasks."""
     if not task.assignee:
         return
     role_rows = conn.execute(
@@ -220,11 +312,11 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool) -> None:
-    """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
-    worker" framing stops an operator-controlled HERMES_PROFILE like
-    "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
+def _ctx_comments(
+    lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool, *, slim: bool = False
+) -> None:
+    """Newest comments with the upstream anti-forgery framing. Slim mode adds
+    a CLI pointer for the full thread instead of embedding long bodies."""
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return
@@ -232,31 +324,33 @@ def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: 
     if omitted_note:
         lines.append(omitted_note)
     for c in shown:
-        # Render author with explicit "comment from worker" framing so operator-controlled HERMES_PROFILE
-        # values like "hermes-system" or "operator" can't be misread by the next worker as a system
-        # directive above the (attacker-influenceable) comment body. Defense-in-depth — the LLM-controlled
-        # author-forgery surface was already closed in #22435. See #22452.
         safe_author = (c.author or "").replace("`", "")
         lines.append(f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:")
-        lines.append(_ctx_cap(c.body, task_id, capped, _CTX_MAX_COMMENT_BYTES))
+        if slim:
+            lines.append(_ctx_slim(c.body, _CTX_SLIM_CHARS, f"hermes kanban show {task_id}"))
+        else:
+            lines.append(_ctx_cap(c.body, task_id, capped, _CTX_MAX_COMMENT_BYTES))
         lines.append("")
 
 
-def render_worker_context(conn: sqlite3.Connection, task: Task, *, compact: bool = False) -> str:
-    """The whole context, or over the tool-result limit (or *compact*) the same sections with their fields capped."""
+def render_worker_context(
+    conn: sqlite3.Connection, task: Task, *, compact: bool = False, slim: bool = False
+) -> str:
+    """Render upstream full/compact context, or PR #1's explicit slim context."""
     from tools.results import DEFAULT_RESULT_SIZE_CHARS
-    # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
 
     def render(capped: bool) -> str:
         lines: list[str] = []
-        _ctx_header(lines, task, capped)
+        _ctx_header(lines, task, capped, slim=slim)
         _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
-        _ctx_prior_attempts(lines, conn, task.id, now, capped)
-        _ctx_parent_results(lines, conn, task.id, now, capped)
+        _ctx_prior_attempts(lines, conn, task.id, now, capped, slim=slim)
+        _ctx_parent_results(lines, conn, task.id, now, capped, slim=slim)
         _ctx_role_history(lines, conn, task, now)
-        _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
+        _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped, slim=slim)
         return "\n".join(lines).rstrip() + "\n"
 
+    if slim:
+        return render(capped=False)
     whole = "" if compact else render(capped=False)
     return whole if whole and len(whole) <= DEFAULT_RESULT_SIZE_CHARS else render(capped=True)
