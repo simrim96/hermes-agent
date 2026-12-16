@@ -170,8 +170,9 @@ def finalize(conn, pipe: dict, root_id: str, child_ids: list[str]) -> None:
                 conn.execute("UPDATE tasks SET skills = ? WHERE id = ?", (json.dumps(skills), cid))
         note = (
             "\n\n---\nRoot wake (pipeline, ship suspended): all children are done and reviewed. Verify "
-            "only: `git status --porcelain --ignore-submodules=all` in the workspace lists the changed "
-            "files and the branch is the target. Then kanban_block(kind=\"needs_input\", reason=\"READY "
+            "only: the changed files listed in the children's review summaries exist in the workspace "
+            "(and, when the workspace is a git repo, `git status --porcelain --ignore-submodules=all` lists "
+            "them on the target branch). Then kanban_block(kind=\"needs_input\", reason=\"READY "
             "FOR HUMAN TEST: <changed files + one-line summary per child>. Test, commit/push yourself, "
             "then complete this card.\"). Do NOT complete, edit, commit, push or create cards."
         ) if pipe.get("ship", True) is False else (
