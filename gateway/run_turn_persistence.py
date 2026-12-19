@@ -12,6 +12,19 @@ import queue
 import threading
 import time
 from agent.i18n import t
+
+
+def _exhausted_session_reset_enabled() -> bool:
+    """Local patch: ``compression.exhausted_session_reset`` (default true = upstream behavior)."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = (load_config() or {}).get("compression") or {}
+        val = cfg.get("exhausted_session_reset", True)
+    except Exception:
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off")
+    return bool(val)
 from agent.turn_failure_copy import (
     FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE,
 )
@@ -412,6 +425,16 @@ class GatewayTurnPersistenceMixin:
                         session_entry.session_id if session_entry else "?")
             from gateway.run import _context_overflow_reply
             guidance = _context_overflow_reply() if detached_route_of(source) else ""
+            if guidance not in (response or ""):
+                response = f"{response}\n\n{guidance}" if response else guidance
+        elif agent_result.get("compression_exhausted") and not _exhausted_session_reset_enabled():
+            # Local patch: compression.exhausted_session_reset=false keeps the transcript (a slow or
+            # down summarizer must not wipe a conversation); the next turn retries compression, and
+            # the context engine's own deterministic fallback bounds the size.
+            logger.info("Keeping session %s after compression exhaustion (exhausted_session_reset=false).",
+                        session_entry.session_id if session_entry else "?")
+            from gateway.run import _context_overflow_reply
+            guidance = _context_overflow_reply()
             if guidance not in (response or ""):
                 response = f"{response}\n\n{guidance}" if response else guidance
         elif agent_result.get("compression_exhausted") and session_entry and session_key:
