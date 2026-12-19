@@ -297,7 +297,7 @@ def kanban_handoff_block() -> str:
         try:
             if not path.is_file():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         if len(text) > 8000:

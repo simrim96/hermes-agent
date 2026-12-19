@@ -71,7 +71,7 @@ def guidance(pipe: dict) -> str:
     if not name:
         return ""
     try:
-        return (Path(pipe["_dir"]) / name).read_text(encoding="utf-8").strip()
+        return (Path(pipe["_dir"]) / name).read_text(encoding="utf-8-sig").strip()
     except OSError as exc:
         logger.warning("pipeline: guidance file unreadable (%s)", exc)
         return ""

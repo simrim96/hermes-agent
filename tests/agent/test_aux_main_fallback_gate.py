@@ -6,7 +6,7 @@ Default/unset stays upstream behaviour (main fallback allowed).
 
 from unittest.mock import MagicMock, patch
 
-import agent.conversation_loop  # noqa: F401 -- preload: the compressor lazy-imports it; first import reads real ~/.hermes (home I/O guard)
+import agent.conversation_loop  # preload: the compressor lazy-imports it; first import reads real ~/.hermes (home I/O guard)
 from agent import auxiliary_client as ac
 from agent.auxiliary_task_config import task_allows_main_fallback
 from agent.context_compressor import ContextCompressor
