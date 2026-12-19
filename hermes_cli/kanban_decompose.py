@@ -17,6 +17,7 @@ up with ``assignee=None``.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from dataclasses import dataclass
@@ -74,6 +75,11 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - End EVERY child body with exactly one line: "Gate: <one shell command>"
+    — a single batched command (use && / ;) that verifies the deliverable
+    end-to-end. The worker runs it once, at the end; no prose gates, no
+    checklists the worker must interpret. Ask for targeted file reads
+    (paths + line ranges), never "read the whole X".
   - Write every title and body in ENGLISH, even if the parent task is in
     another language (English tokenizes cheaper on every worker model).
     Keep paths, identifiers and quoted UI strings verbatim.
@@ -303,13 +309,19 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
     return children, ""
 
 
-def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str,
+                  pipe: Optional[dict] = None, root_title: str = "") -> DecomposeOutcome:
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
     children, reason = _clean_children(task_id, raw_tasks, routing)
     if reason:
         return DecomposeOutcome(task_id, False, reason)
+    if pipe:
+        from hermes_cli import kanban_pipeline as _pl
+        children = _pl.shape_children(pipe, children, parsed, task_id, root_title)
+        if not children:
+            return DecomposeOutcome(task_id, False, "pipeline: no implementation card after shaping")
     try:
         with kbc.connect_closing() as conn:
             child_ids = decompose_triage_task(
@@ -318,7 +330,7 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
                 root_assignee=routing.orchestrator,
                 children=children,
                 author=author,
-                auto_promote=routing.auto_promote,
+                auto_promote=routing.auto_promote and not pipe,
             )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
@@ -327,6 +339,15 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
         return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
+    if pipe:
+        from hermes_cli import kanban_pipeline as _pl
+        try:
+            with kbc.connect_closing() as conn:
+                _pl.finalize(conn, pipe, task_id, child_ids)
+        except Exception:
+            logger.exception("pipeline: finalize failed on %s (graph created, check workspace/skills)", task_id)
+            with contextlib.suppress(Exception), kbc.connect_closing() as conn:
+                kb.recompute_ready(conn)
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
@@ -346,8 +367,20 @@ def decompose_task(
         return DecomposeOutcome(task_id, False, reason)
 
     routing = _load_routing(root_assignee=task.assignee)
+    # LOCAL PATCH: per-board pipeline (board.json "pipeline") — restricted roster,
+    # board guidance appended to the system prompt, deterministic graph shaping.
+    from hermes_cli import kanban_pipeline as _pl
+    pipe = _pl.load(_current_board_slug())
+    system = _SYSTEM_PROMPT
+    if pipe:
+        routing.roster, routing.valid_names, dflt = _pl.filter_roster(pipe, routing.roster, routing.valid_names)
+        if dflt:
+            routing.default_assignee = dflt
+        extra = _pl.guidance(pipe)
+        if extra:
+            system = _SYSTEM_PROMPT + "\n\nBOARD PIPELINE RULES (override the generic rules above):\n" + extra
     raw, reason = _call_aux(
-        "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
+        "decompose", task_id, aux_task="kanban_decomposer", system=system,
         user=_USER_TEMPLATE.format(
             **_task_prompt_fields(task),
             board=_current_board_slug() or "(unknown)",
@@ -364,6 +397,15 @@ def decompose_task(
         return DecomposeOutcome(task_id, False, "LLM returned malformed JSON")
 
     audit_author = author or _profile_author()
+    if pipe:
+        # Pipeline boards always fan out (impl -> review -> git-ops), even for one change.
+        if not parsed.get("fanout"):
+            parsed = {
+                "fanout": True, "branch": parsed.get("branch"),
+                "tasks": [{"title": parsed.get("title") or task.title, "body": parsed.get("body") or task.body or "",
+                           "assignee": parsed.get("assignee"), "parents": []}],
+            }
+        return _apply_fanout(task_id, parsed, routing, audit_author, pipe=pipe, root_title=task.title)
     if not parsed.get("fanout"):
         return _apply_single(task, parsed, routing, audit_author)
     return _apply_fanout(task_id, parsed, routing, audit_author)

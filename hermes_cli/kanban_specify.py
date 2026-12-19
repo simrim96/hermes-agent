@@ -49,6 +49,10 @@ heading, in this order:
   **Acceptance criteria** — checklist of concrete, verifiable conditions.
   **Out of scope** — short list of things NOT to touch (omit if nothing
       obvious; never invent scope creep).
+  **Gate** — last line: exactly ONE shell command (steps batched with
+      && / ;) that verifies the deliverable end-to-end. The worker runs
+      it once, at the end. No prose gates; prefer targeted reads over
+      whole-file exploration.
 
 Rules:
   - Keep the tightened title close in meaning to the original idea — do

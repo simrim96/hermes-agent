@@ -263,6 +263,19 @@ SESSION_SEARCH_GUIDANCE = (
 # (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
 SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
 
+def strip_kanban_orchestrator_mode(guidance: str) -> str:
+    """Drop the '## Orchestrator mode' section from KANBAN_GUIDANCE for leaf workers.
+
+    The section teaches task decomposition (kanban_create fan-out, kanban_complete
+    with created_cards) — the job of root/orchestrator cards, forbidden to workers
+    by the Do NOT lines — yet it rode every kanban session's system prompt.
+    Root-owner profiles keep the full block; see agent_init's guidance gate.
+    """
+    import re
+
+    return re.sub(r"## Orchestrator mode\n.*?(?=## |\Z)", "", guidance, count=1, flags=re.DOTALL)
+
+
 def kanban_handoff_block() -> str:
     """Prior run's handoff note for this card, injected into the worker prompt.
 
@@ -284,7 +297,7 @@ def kanban_handoff_block() -> str:
         try:
             if not path.is_file():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         if len(text) > 8000:

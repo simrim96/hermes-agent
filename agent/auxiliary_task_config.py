@@ -56,6 +56,20 @@ def _get_auxiliary_task_config(task: str, _seen: frozenset = frozenset()) -> dic
     return config
 
 
+def task_allows_main_fallback(task: str | None) -> bool:
+    """LOCAL PATCH: ``auxiliary.<task>.main_fallback: false`` keeps the task off every main-agent route
+    (main model retry, main fallback chain, discovery). Default/unset/unreadable = True (upstream)."""
+    if not task:
+        return True
+    try:
+        value = _get_auxiliary_task_config(str(task)).get("main_fallback", True)
+    except Exception:  # health: allow BLE001 -- a config read must never break an aux call
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off"}
+    return value is not False
+
+
 def _task_config(task: str, _seen: frozenset) -> dict[str, Any]:
     aux = _SESSION_AUXILIARY.get()
     if aux is None:
