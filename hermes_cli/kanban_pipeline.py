@@ -52,7 +52,7 @@ def load(board: str) -> Optional[dict]:
     try:
         from hermes_cli import kanban_db as kb
         meta = kb.read_board_metadata(board) or {}
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unreadable board metadata = pipeline off; dispatch must never crash
         return None
     pipe = meta.get("pipeline")
     if not isinstance(pipe, dict) or not pipe.get("assignees"):
@@ -61,7 +61,7 @@ def load(board: str) -> Optional[dict]:
     try:
         from hermes_cli import kanban_db as kb
         pipe["_dir"] = str(Path(kb.board_dir(board)))
-    except Exception:
+    except Exception:  # health: allow BLE001 -- board_dir fallback keeps the pipeline alive on a transient DB error
         pipe["_dir"] = str(Path.home() / ".hermes" / "kanban" / "boards" / board)
     return pipe
 
@@ -202,7 +202,7 @@ def finalize(conn, pipe: dict, root_id: str, child_ids: list[str]) -> None:
     for (prev_root,) in rows:
         try:
             link_tasks(conn, prev_root, child_ids[0])
-        except Exception as exc:  # cycle/running guard: log, never fail the fan-out
+        except Exception as exc:  # health: allow BLE001 -- cycle/running guard: expected, logged, never fail the fan-out
             logger.warning("pipeline: serialize link %s -> %s failed: %s", prev_root, child_ids[0], exc)
     _promote(conn)
 

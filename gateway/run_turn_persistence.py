@@ -20,7 +20,7 @@ def _exhausted_session_reset_enabled() -> bool:
         from hermes_cli.config import load_config
         cfg = (load_config() or {}).get("compression") or {}
         val = cfg.get("exhausted_session_reset", True)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- config read must never break turn persistence; default = upstream behavior
         return True
     if isinstance(val, str):
         return val.strip().lower() not in ("0", "false", "no", "off")
