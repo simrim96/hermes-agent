@@ -2519,7 +2519,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         max_commands = telegram_menu_max_commands()
         # Skill discovery resolves every skill path on disk; a slow filesystem after a reconnect must
         # not hold the gateway loop past the liveness watchdog (#110707). Only the Bot API call stays here.
-        menu_kwargs = {"max_commands": max_commands}
+        menu_kwargs: dict[str, Any] = {"max_commands": max_commands}
         if hasattr(self, "_telegram_quick_commands"):
             menu_kwargs["quick_commands"] = self._telegram_quick_commands
         menu_commands, hidden_count = await asyncio.to_thread(telegram_menu_commands, **menu_kwargs)
@@ -5860,7 +5860,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     return
                 from telegram import BotCommandScopeChat
                 from hermes_cli.commands_platforms import telegram_menu_commands, telegram_menu_max_commands
-                menu_kwargs = {"max_commands": telegram_menu_max_commands()}
+                menu_kwargs: dict[str, Any] = {"max_commands": telegram_menu_max_commands()}
                 if hasattr(self, "_telegram_quick_commands"):
                     menu_kwargs["quick_commands"] = self._telegram_quick_commands
                 menu_commands, _ = await asyncio.to_thread(telegram_menu_commands, **menu_kwargs)
