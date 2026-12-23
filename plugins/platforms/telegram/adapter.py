@@ -487,6 +487,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
         extra = self.config.extra
+        # Secondary adapters are constructed inside their own profile scope. Snapshot quick
+        # commands now: menu registration later runs off-loop and must not read the launch profile.
+        try:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config() or {}
+            quick = cfg.get("quick_commands") if isinstance(cfg, dict) else None
+            self._telegram_quick_commands = quick if isinstance(quick, dict) else {}
+        except Exception:
+            logger.debug("Could not snapshot Telegram quick commands", exc_info=True)
+            self._telegram_quick_commands = {}
         self._app: Optional[Application] = None
         self._seen_update_ids: dict = {}
         self._inflight_update_ids: dict = {}
@@ -2509,7 +2519,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         max_commands = telegram_menu_max_commands()
         # Skill discovery resolves every skill path on disk; a slow filesystem after a reconnect must
         # not hold the gateway loop past the liveness watchdog (#110707). Only the Bot API call stays here.
-        menu_commands, hidden_count = await asyncio.to_thread(telegram_menu_commands, max_commands=max_commands)
+        menu_kwargs = {"max_commands": max_commands}
+        if hasattr(self, "_telegram_quick_commands"):
+            menu_kwargs["quick_commands"] = self._telegram_quick_commands
+        menu_commands, hidden_count = await asyncio.to_thread(telegram_menu_commands, **menu_kwargs)
         bot_commands = self._bot_commands(menu_commands)
         # Descriptions are localized, so the fingerprint carries the language: a display.language change
         # invalidates the lazily registered forum scopes (and any future "skip if unchanged" check).
@@ -5847,8 +5860,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     return
                 from telegram import BotCommandScopeChat
                 from hermes_cli.commands_platforms import telegram_menu_commands, telegram_menu_max_commands
-                menu_commands, _ = await asyncio.to_thread(
-                    telegram_menu_commands, max_commands=telegram_menu_max_commands())
+                menu_kwargs = {"max_commands": telegram_menu_max_commands()}
+                if hasattr(self, "_telegram_quick_commands"):
+                    menu_kwargs["quick_commands"] = self._telegram_quick_commands
+                menu_commands, _ = await asyncio.to_thread(telegram_menu_commands, **menu_kwargs)
                 bot_commands = self._bot_commands(menu_commands)
                 await self._bot.set_my_commands(bot_commands, scope=BotCommandScopeChat(chat_id=chat_id))
                 self._forum_command_registered.add(chat_id)

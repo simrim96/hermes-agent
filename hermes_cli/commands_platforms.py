@@ -163,7 +163,8 @@ def _prioritize_telegram_menu_candidates(
     candidates: list[tuple[str, str, str, str]]) -> list[tuple[str, str, str, str]]:
     """Order ``(final_name, description, source, raw_name)`` candidates; the default priority
     applies to core only, "replace" mode ignores it. ``raw_name`` is the pre-clamp name so a
-    configured long command stays addressable."""
+    configured long command stays addressable. Unranked quick commands precede other unranked
+    candidates so the menu cap cannot silently hide user-defined commands."""
     menu_cfg = _telegram_command_menu_config()
     configured_rank = _sanitized_rank(menu_cfg["priority"])
     default_rank = _sanitized_rank(_TELEGRAM_MENU_PRIORITY)
@@ -178,7 +179,7 @@ def _prioritize_telegram_menu_candidates(
             idx_val = indexes[table]
             if idx_val is not None:
                 return (tier, idx_val, stable_index)
-        return (len(tiers), 0, stable_index)
+        return (len(tiers), -1 if source == "quick" else 0, stable_index)
 
     return [c for _i, c in sorted(enumerate(candidates), key=lambda item: _rank(*item))]
 
@@ -305,17 +306,63 @@ def _collect_gateway_skill_entries(
     return (plugin_entries + dynamic_entries[:remaining])[:max_slots], hidden_count
 
 
-def telegram_menu_commands(max_commands: int = 100) -> tuple[list[tuple[str, str]], int]:
+def _telegram_quick_command_entries(
+    reserved_names: set[str], quick_commands: Mapping | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """Collect quick commands only when their Telegram name resolves back to the same key.
+
+    ``quick_commands`` lets a profile-scoped adapter supply its own catalog without reading the
+    launch profile's config; ``None`` preserves the CLI's current-config behavior.
+    """
+    try:
+        from hermes_cli.commands import registered_command_key
+        if quick_commands is None:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config() or {}
+            quick = cfg.get("quick_commands") if isinstance(cfg, Mapping) else None
+        else:
+            quick = quick_commands
+    except Exception:
+        logger.debug("Telegram quick command catalog unavailable", exc_info=True)
+        return []
+    if not isinstance(quick, Mapping):
+        return []
+
+    entries: list[tuple[str, str, str, str]] = []
+    for raw_name in sorted(key for key in quick if isinstance(key, str)):
+        meta = quick[raw_name]
+        if not isinstance(meta, Mapping) or meta.get("type") not in {"exec", "alias"}:
+            continue
+        name = _sanitize_telegram_name(raw_name)
+        if not name or len(name) > _CMD_NAME_LIMIT or name in reserved_names:
+            continue
+        if registered_command_key(quick, name) != raw_name:
+            continue
+        description = meta.get("description")
+        if not isinstance(description, str) or not description.strip():
+            description = f"Quick command ({meta['type']})"
+        entries.append((name, _truncate_desc(description, 40), f"quick:{raw_name}", raw_name))
+        reserved_names.add(name)
+    return entries
+
+
+def telegram_menu_commands(
+    max_commands: int = 100, *, quick_commands: Mapping | None = None,
+) -> tuple[list[tuple[str, str]], int]:
     """``(menu_commands, hidden_count)`` for Telegram, capped to the Bot API limit. Tier order:
-    core CommandDefs, plugin slash commands, skill commands (alphabetical; hub and
+    core CommandDefs, quick commands, plugin slash commands, skill commands (alphabetical; hub and
     telegram-disabled skills excluded). Tiers keep relative order unless named in
     ``platforms.telegram.extra.command_menu.priority`` — applied *before* the cap, so a
-    prioritized dynamic command can displace an unprioritized core command."""
+    prioritized dynamic command can displace an unprioritized core command. An explicit
+    ``quick_commands`` mapping keeps the catalog scoped to the caller's profile."""
     core_commands = list(telegram_bot_commands(include_plugins=False))
+    reserved_names = {n for n, _ in core_commands}
+    quick_entries = _telegram_quick_command_entries(reserved_names, quick_commands=quick_commands)
     entries, hidden_count = _collect_gateway_skill_entries(
-        platform="telegram", max_slots=None, reserved_names={n for n, _ in core_commands},
+        platform="telegram", max_slots=None, reserved_names=reserved_names,
         desc_limit=40, sanitize_name=_sanitize_telegram_name)
     candidates = [(name, desc, "core", name) for name, desc in core_commands]
+    candidates += [(name, desc, "quick", raw) for name, desc, _key, raw in quick_entries]
     candidates += [(name, desc, "skill" if cmd_key else "plugin", raw)
                    for name, desc, cmd_key, raw in entries]
     candidates = _prioritize_telegram_menu_candidates(candidates)
