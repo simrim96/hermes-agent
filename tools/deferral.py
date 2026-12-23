@@ -431,6 +431,18 @@ load_config = functools.partial(_config_from_loader, "load_config")
 load_config_readonly = functools.partial(_config_from_loader, "load_config_readonly")  # no copy
 
 
+def _eager_tool_names() -> frozenset:
+    """LOCAL PATCH: ``tools.tool_search.eager`` - tool names never deferred (e.g. plugin tools a
+    weak local model must see directly). Read-only config is mtime-cached; any failure = empty."""
+    try:
+        import hermes_cli.config as _cfg_mod
+        ts = ((_cfg_mod.load_config_readonly() or {}).get("tools") or {}).get("tool_search") or {}
+        raw = ts.get("eager") if isinstance(ts, dict) else None
+        return frozenset(str(n).strip() for n in raw if str(n).strip()) if isinstance(raw, list) else frozenset()
+    except Exception:
+        return frozenset()
+
+
 def _core_tool_names() -> frozenset[str]:
     """Names that never defer by default."""
     return frozenset(_HERMES_CORE_TOOLS)
@@ -450,6 +462,8 @@ def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) 
     user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
     plugin tool). Bridge names never defer."""
     if name in BRIDGE_TOOL_NAMES:
+        return False
+    if name in _eager_tool_names():  # LOCAL PATCH: tools.tool_search.eager keeps plugin tools visible
         return False
     if defer_tools is not None and name in defer_tools:
         return True
