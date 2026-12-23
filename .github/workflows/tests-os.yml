@@ -12,7 +12,7 @@ name: OS-specific tests
 # is where those markers actually execute:
 #
 #   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-16vcpu-windows-2025 and windows-latest-16-core-arm
+#   windows  → ``-m platforms``    on windows-2025 and windows-11-arm
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
@@ -364,7 +364,7 @@ jobs:
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
