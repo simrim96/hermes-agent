@@ -435,11 +435,11 @@ def _eager_tool_names() -> frozenset:
     """LOCAL PATCH: ``tools.tool_search.eager`` - tool names never deferred (e.g. plugin tools a
     weak local model must see directly). Read-only config is mtime-cached; any failure = empty."""
     try:
-        import hermes_cli.config as _cfg_mod
-        ts = ((_cfg_mod.load_config_readonly() or {}).get("tools") or {}).get("tool_search") or {}
+        ts = ((hermes_config.load_config_readonly() or {}).get("tools") or {}).get("tool_search") or {}
         raw = ts.get("eager") if isinstance(ts, dict) else None
         return frozenset(str(n).strip() for n in raw if str(n).strip()) if isinstance(raw, list) else frozenset()
-    except Exception:
+    except Exception:  # health: allow BLE001 -- config failure must leave tools eager
+        logger.debug("Failed to load eager tool names; using no eager overrides", exc_info=True)
         return frozenset()
 
 

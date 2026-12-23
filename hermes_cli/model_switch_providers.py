@@ -1360,7 +1360,8 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
     try:
         from hermes_cli.config import load_config_readonly
         _pinned = (load_config_readonly() or {}).get("cli", {}).get("model_provider_order")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unreadable config must not hide picker rows
+        logger.debug("Provider order config unavailable; using default order", exc_info=True)
         _pinned = None
     if not isinstance(_pinned, list) or not _pinned:
         _pinned = ["local-strata", "remote-strata", "anthropic", "deepseek"]
