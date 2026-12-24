@@ -96,8 +96,10 @@ jobs:
             runner: macos-latest
             marker: macos
             workers: '3'
-          # Hosted windows-2025 has 4 vCPU; these tests spawn nested PowerShell trees.
-          # Oversubscription starves cold child startup before fixture idle deadlines.
+          # Hosted windows-2025 has 4 vCPU; the previous Blacksmith 16-vCPU/16-worker
+          # tuning no longer applies. These files spawn nested PowerShell trees, and
+          # CPU-count parallelism already starves cold child startup before the
+          # fixture's idle deadline.
           - name: Windows-only tests
             runner: windows-2025
             marker: windows
