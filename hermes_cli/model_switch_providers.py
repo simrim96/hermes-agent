@@ -1355,8 +1355,25 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
                 row["total_models"] = row.get("total_models", len(models)) + 1
             break
 
-    # Current provider first, then by model count descending
-    results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
+    # Local patch: pinned provider order first (config cli.model_provider_order, else default),
+    # then current provider first, then by model count descending.
+    try:
+        from hermes_cli.config import load_config_readonly
+        _pinned = (load_config_readonly() or {}).get("cli", {}).get("model_provider_order")
+    except Exception:  # health: allow BLE001 -- unreadable config must not hide picker rows
+        logger.debug("Provider order config unavailable; using default order", exc_info=True)
+        _pinned = None
+    if not isinstance(_pinned, list) or not _pinned:
+        _pinned = ["local-strata", "remote-strata", "anthropic", "deepseek"]
+    _pin_rank = {str(s).strip().lower(): i for i, s in enumerate(_pinned)}
+
+    def _pin_key(r):
+        sid = str(r.get("slug") or "").strip().lower()
+        pid = str(r.get("provider_id") or "").strip().lower()
+        return (_pin_rank.get(sid, _pin_rank.get(pid, len(_pin_rank))),
+                not r["is_current"], -r["total_models"])
+
+    results.sort(key=_pin_key)
     return results
 
 
