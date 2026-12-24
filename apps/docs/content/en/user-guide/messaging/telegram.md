@@ -204,9 +204,9 @@ For a suspected late replay, compare both occurrences' bot/agent, chat/topic,
 
 ### Command menu priority and cap (Optional)
 
-Hermes registers its command menu automatically when the Telegram gateway starts. The menu is built from the central slash-command registry plus eligible plugin/skill commands, then capped so Telegram accepts the payload reliably. The default cap is 60 commands — enough to keep all built-in commands plus common skill commands visible.
+Hermes registers its command menu automatically when the Telegram gateway starts. The menu is built from the central slash-command registry, dispatchable quick commands, and eligible plugin/skill commands, then capped so Telegram accepts the payload reliably. The default cap is 60 commands — enough to keep all built-in commands plus common skill commands visible. Quick commands remain ahead of other unranked candidates when the cap is applied.
 
-If you have skill, plugin, or built-in commands that should stay visible in Telegram's `/` picker, prioritize them in `~/.hermes/config.yaml`:
+If you have quick commands, skills, plugins, or built-in commands that should stay visible in Telegram's `/` picker, prioritize them in `~/.hermes/config.yaml`:
 
 ```yaml
 platforms:
@@ -216,6 +216,7 @@ platforms:
         max_commands: 60
         priority_mode: prepend  # prepend | append | replace
         priority:
+          - my_quick_command
           - my_plugin_command
           - excalidraw       # skill commands work here too
 ```
@@ -226,13 +227,13 @@ platforms:
 - `append`: keep Hermes defaults first, then your commands
 - `replace`: use only your list for priority ordering
 
-Priority is applied to the **combined** candidate list (core commands, plugin commands, and skill commands) before the cap is enforced — so a prioritized skill command is guaranteed a menu slot even when core commands alone would fill the menu. Previously skills were always trimmed first and alphabetically, so late-alphabet skills could never appear regardless of `priority`.
+Priority is applied to the **combined** candidate list (core commands, quick commands, plugin commands, and skill commands) before the cap is enforced — so a prioritized quick command or skill command is guaranteed a menu slot even when core commands alone would fill the menu. Unranked quick commands also precede other unranked candidates. Previously skills were always trimmed first and alphabetically, so late-alphabet skills could never appear regardless of `priority`.
 
 Telegram allows up to 100 BotCommands, but large command payloads can fail. Hermes defaults to 60 for reliability and clamps configured values to `1..100`; use `/help <page>` (e.g. `/help 2`) for the full command list.
 
-### Inline command picker: search every command (no cap)
+### Inline command picker: search the full core/plugin/skill catalog (no cap)
 
-The `/` menu is capped, but Telegram's **inline mode** is not. Once enabled, type `@yourbotname` followed by a search term in any chat to get a live, searchable picker over **every** Hermes command and installed skill — results are computed per keystroke and paginated, so nothing is ever trimmed:
+The `/` menu is capped, but Telegram's **inline mode** is not. Once enabled, type `@yourbotname` followed by a search term in any chat to get a live, searchable picker over **every** core, plugin, and installed skill command — results are computed per keystroke and paginated, so nothing is ever trimmed. Quick commands are included in the native `/` menu above.
 
 ```
 @yourbotname plan            → tap the /plan result to send it
