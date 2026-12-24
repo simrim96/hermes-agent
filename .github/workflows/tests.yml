@@ -46,7 +46,7 @@ jobs:
     # on the split without a planning job.
     name: Run tests (${{ matrix.slice }}/6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -119,8 +119,10 @@ jobs:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/6
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
-          HERMES_TEST_WORKERS: 24
-          HERMES_TEST_FILE_TIMEOUT: 600
+          # Hosted ubuntu-24.04 has 4 vCPU; 24 workers starve child processes
+          # and turn timing-sensitive tests into false failures.
+          HERMES_TEST_WORKERS: 3
+          HERMES_TEST_FILE_TIMEOUT: 900
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
