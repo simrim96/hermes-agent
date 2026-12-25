@@ -19,8 +19,10 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+from agent.compression_marker import elide_middle
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from tools.results import DEFAULT_RESULT_SIZE_CHARS, head_tail_split
 
 from utils import env_int
 
@@ -49,10 +51,6 @@ heading, in this order:
   **Acceptance criteria** — checklist of concrete, verifiable conditions.
   **Out of scope** — short list of things NOT to touch (omit if nothing
       obvious; never invent scope creep).
-  **Gate** — last line: exactly ONE shell command (steps batched with
-      && / ;) that verifies the deliverable end-to-end. The worker runs
-      it once, at the end. No prose gates; prefer targeted reads over
-      whole-file exploration.
 
 Rules:
   - Keep the tightened title close in meaning to the original idea — do
@@ -139,11 +137,12 @@ def _load_triage_task(task_id: str) -> tuple[Optional[kb.Task], str]:
 
 
 def _task_prompt_fields(task: kb.Task) -> dict[str, str]:
-    """Bounded ``task_id``/``title``/``body`` for the user prompt templates."""
+    """Bounded ``task_id``/``title``/``body`` for the user prompt templates. An oversized body keeps both
+    ends (acceptance criteria sit last); this model has no tools, so no file is named."""
     return {
         "task_id": task.id,
         "title": _truncate(task.title or "", 400),
-        "body": _truncate(task.body or "(no body)", 4000),
+        "body": elide_middle(task.body or "(no body)", *head_tail_split(DEFAULT_RESULT_SIZE_CHARS)),
     }
 
 

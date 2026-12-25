@@ -356,10 +356,14 @@ def telegram_menu_commands(
     prioritized dynamic command can displace an unprioritized core command. An explicit
     ``quick_commands`` mapping keeps the catalog scoped to the caller's profile."""
     core_commands = list(telegram_bot_commands(include_plugins=False))
-    reserved_names = {n for n, _ in core_commands}
-    quick_entries = _telegram_quick_command_entries(reserved_names, quick_commands=quick_commands)
+    # Built-in aliases dispatch before bundles even though the menu lists only canonical names.
+    reserved = {n for n, _ in core_commands}
+    reserved.update(_sanitize_telegram_name(n) for n in RETIRED_COMMANDS)
+    reserved.update(_sanitize_telegram_name(alias) for cmd in COMMAND_REGISTRY
+                    if not cmd.cli_only or cmd.gateway_config_gate for alias in cmd.aliases)
+    quick_entries = _telegram_quick_command_entries(reserved, quick_commands=quick_commands)
     entries, hidden_count = _collect_gateway_skill_entries(
-        platform="telegram", max_slots=None, reserved_names=reserved_names,
+        platform="telegram", max_slots=None, reserved_names=reserved,
         desc_limit=40, sanitize_name=_sanitize_telegram_name)
     candidates = [(name, desc, "core", name) for name, desc in core_commands]
     candidates += [(name, desc, "quick", raw) for name, desc, _key, raw in quick_entries]

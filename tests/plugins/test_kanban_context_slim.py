@@ -45,7 +45,7 @@ def test_prior_attempts_merge_identical_crashes(kanban_home):
             _add_run(conn, task_id, "crashed", error=long_err, started=t0 + i * 600)
         _add_run(conn, task_id, "timed_out", error="stuck on tests", started=t0 + 4000)
         _add_run(conn, task_id, "completed", summary="final report " + "y" * 300, started=t0 + 5000)
-        ctx = kb.build_worker_context(conn, task_id)
+        ctx = kb.build_worker_context(conn, task_id, slim=True)
         # The crash wave collapses to one merged marker line.
         assert "(x6 identical)" in ctx
         assert "- Attempt 1-6 — crashed" in ctx
@@ -68,7 +68,7 @@ def test_comments_slimmed_with_pointer(kanban_home):
         kb.add_comment(conn, task_id, "worker-a", big)
         kb.add_comment(conn, task_id, "worker-b", "short note")
         conn.commit()
-        ctx = kb.build_worker_context(conn, task_id)
+        ctx = kb.build_worker_context(conn, task_id, slim=True)
         assert f"hermes kanban show {task_id}" in ctx  # pointer for the full thread
         assert big not in ctx
         assert "short note" in ctx
@@ -84,7 +84,7 @@ def test_parent_result_slimmed_with_pointer(kanban_home):
         conn.commit()
         _add_run(conn, parent, "completed", summary="handoff: " + "w" * 1500)
         child = kb.create_task(conn, title="child", parents=[parent])
-        ctx = kb.build_worker_context(conn, child)
+        ctx = kb.build_worker_context(conn, child, slim=True)
         assert "## Parent task results" in ctx
         assert f"hermes kanban show {parent}" in ctx
         assert "handoff: " + "w" * 600 not in ctx

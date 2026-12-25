@@ -42,32 +42,31 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
-# LOCAL PATCH (simrim96): transient-scope memory properties — MemoryHigh == MemoryMax
-# plus a small swap cap. Dropped by the probe if the systemd in use rejects them
-# (see _systemd_run_user_scope_available).
+# RAM a single worker must leave for the rest of the machine: this much or 10%, whichever is
+# larger, but never more than half (small hosts).
+_HOST_MEMORY_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+# Highest kernel OOM preference. Children inherit the gateway's own score (200 in the generated
+# unit), so when the whole host runs out of memory the kernel would pick the largest process,
+# often the gateway (#170213). Raising the score needs no privilege.
+_CHILD_OOM_SCORE_ADJ = 1000
+# What systemd gives a user service, the generated gateway unit included.
+_SERVER_OOM_SCORE_ADJ = 200
+# ``choom`` prefix that applies it, set only once the availability probe has seen it work.
+# systemd has no property for this on scopes (``OOMScoreAdjust=`` is refused), and a ``sh -c``
+# prefix is not transparent: dash drops variables such as exported bash functions.
+_OOM_PREFERENCE_PREFIX: list[str] = []
+# PR #1 resource controls; the probe disables them on older systemd versions.
 _SYSTEMD_SCOPE_MEM_PROPS = True
-# Swap allowed to a worker: only a buffer. Without a cap, a runaway spills into
-# zram/swap and puts the whole machine into reclaim instead of dying in-cgroup.
 _DEFAULT_WORKER_SWAP_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _worker_slice() -> str:
-    """systemd slice hosting gateway and workers (``HERMES_WORKER_SLICE``).
-
-    The slice cap bounds the SUM of the tree: without it, 3 workers at 4G plus
-    a 9G gateway reach 21G on a 16G host — a global OOM even when every single
-    process is within its own cap."""
+    """Slice hosting gateway and workers; its cap bounds their combined memory."""
     return os.getenv("HERMES_WORKER_SLICE", "hermes-workers.slice").strip() or "hermes-workers.slice"
 
 
 def _worker_swap_max_bytes() -> int:
-    """Worker swap cap (``TERMINAL_LOCAL_SWAP_MAX_MB``, default 512 MiB).
-
-    A worker that blows past ``MemoryMax`` must die inside its own cgroup: if it
-    can spill GBs into swap first, every other process on the host starves for
-    minutes (measured: 13G allocation with swap unlimited held the box in
-    reclaim >5 min instead of triggering the in-cgroup OOM kill)."""
+    """Worker swap cap (``TERMINAL_LOCAL_SWAP_MAX_MB``, default 512 MiB)."""
     override = os.getenv("TERMINAL_LOCAL_SWAP_MAX_MB", "").strip()
     if override:
         try:
@@ -83,58 +82,85 @@ def _worker_swap_max_bytes() -> int:
     return _DEFAULT_WORKER_SWAP_MAX_BYTES
 
 
-def _worker_memory_max_bytes() -> int:
-    """Finite per-worker cgroup limit that can never widen host risk.
-    ``TERMINAL_LOCAL_MEMORY_MAX_MB`` is honored only when it *tightens* the safe
-    bound (min of the gateway's cgroup-v2 ``memory.max`` and half of physical RAM,
-    capped at 4 GiB), so an oversized override cannot exceed the enclosing slice.
+def drop_inherited_oom_preference() -> None:
+    """A gateway or dashboard backend started from a scoped command (a kanban worker's client,
+    ``hermes update`` in a terminal) serves everyone and outlives that command: go back to a
+    service's score, so it is not killed first in the command's place. Best effort."""
+    if not _IS_LINUX:
+        return
+    score = Path("/proc/self/oom_score_adj")
+    try:
+        if int(score.read_text(encoding="utf-8-sig")) == _CHILD_OOM_SCORE_ADJ:
+            score.write_text(str(_SERVER_OOM_SCORE_ADJ), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not reset the inherited OOM score: %s", exc)
 
-    The proposed local-memory-guard environment override is honored when it tightens the safe bound, so this
-    isolation composes with PR #57121 instead of inventing a second knob.
-    """
-    override_bound: Optional[int] = None
-    override = os.getenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "").strip()
-    if override:
+
+def _memory_overrides() -> list[int]:
+    """Valid ``TERMINAL_LOCAL_MEMORY_MAX_MB`` limits in bytes: the process environment's, and the
+    active profile's ``.env`` value, which a multiplexed gateway keeps out of ``os.environ``."""
+    from agent.secret_scope import current_secret_scope
+
+    name = "TERMINAL_LOCAL_MEMORY_MAX_MB"
+    limits: list[int] = []
+    for raw in {os.getenv(name) or "", (current_secret_scope() or {}).get(name) or ""}:
+        value = raw.strip()
+        if not value:
+            continue
         try:
-            parsed = int(override) * 1024 * 1024
+            parsed = int(value) * 1024 * 1024
         except ValueError:
             parsed = -1
         if parsed >= _MIN_WORKER_MEMORY_MAX_BYTES:
-            override_bound = parsed
+            limits.append(parsed)
         else:
             logger.warning(
                 "Ignoring invalid TERMINAL_LOCAL_MEMORY_MAX_MB=%r; "
                 "expected an integer representing at least %d MiB",
-                override, _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024))
-    candidates: list[int] = []
-    try:
-        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
-            if line.startswith("0::"):
-                relative = line.partition("::")[2].lstrip("/")
-                raw_limit = (
-                    Path("/sys/fs/cgroup") / relative / "memory.max"
-                ).read_text(encoding="utf-8-sig").strip()
-                if raw_limit.isdigit():
-                    cgroup_limit = int(raw_limit)
-                    if cgroup_limit >= _MIN_WORKER_MEMORY_MAX_BYTES:
-                        candidates.append(cgroup_limit)
-                break
-    except (OSError, ValueError):
-        pass
+                value, _MIN_WORKER_MEMORY_MAX_BYTES // (1024 * 1024))
+    return limits
 
+
+def _enclosing_cgroup_limits() -> list[int]:
+    """Finite cgroup-v2 ``memory.max`` values of this process's cgroup and every ancestor: the
+    limit may sit on a parent slice or a container's root instead of the gateway's own unit."""
+    root = Path("/sys/fs/cgroup")
+    limits: list[int] = []
     try:
-        physical_bytes = int(os.sysconf("SC_PHYS_PAGES")) * int(
-            os.sysconf("SC_PAGE_SIZE")
-        )
-        physical_bound = min(
-            _WORKER_MEMORY_MAX_CAP_BYTES,
-            max(_MIN_WORKER_MEMORY_MAX_BYTES, physical_bytes // 2),
-        )
-        candidates.append(physical_bound)
+        lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return limits
+    relative = next((line[3:].lstrip("/") for line in lines if line.startswith("0::")), None)
+    if relative is None:
+        return limits
+    leaf = root / relative
+    for directory in (leaf, *leaf.parents):
+        if not directory.is_relative_to(root):
+            break
+        try:
+            raw_limit = (directory / "memory.max").read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError):
+            continue
+        if raw_limit.isdigit() and int(raw_limit) >= _MIN_WORKER_MEMORY_MAX_BYTES:
+            limits.append(int(raw_limit))
+    return limits
+
+
+def _worker_memory_max_bytes() -> int:
+    """Per-worker cgroup limit: physical RAM minus a reserve for the rest of the machine, never
+    above a limit enclosing the gateway. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` can only tighten it.
+
+    It bounds one worker, not the sum of several; what keeps the gateway alive when the host
+    itself runs out is ``_OOM_PREFERENCE_PREFIX``.
+    """
+    candidates = _enclosing_cgroup_limits()
+    try:
+        physical = int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+        reserve = min(physical // 2, max(_HOST_MEMORY_RESERVE_BYTES, physical // 10))
+        candidates.append(max(_MIN_WORKER_MEMORY_MAX_BYTES, physical - reserve))
     except (OSError, ValueError, TypeError):
         pass
-    safe_bound = min(candidates) if candidates else _DEFAULT_WORKER_MEMORY_MAX_BYTES
-    return min(override_bound, safe_bound) if override_bound else safe_bound
+    return min([*(candidates or [_DEFAULT_WORKER_MEMORY_MAX_BYTES]), *_memory_overrides()])
 
 
 def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
@@ -146,12 +172,6 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     memory_max_bytes = _worker_memory_max_bytes()
     limit = ["--property", f"MemoryMax={memory_max_bytes}"] if memory_max else []
-    # LOCAL PATCH (simrim96): MemoryHigh == MemoryMax and a small MemorySwapMax — with
-    # MemoryHigh below the max the kernel *throttles* instead of killing, so a runaway
-    # worker keeps the whole box in reclaim for minutes; equal values give an immediate
-    # in-cgroup kill, and the swap cap stops it from spilling and starving every other
-    # process on a 16G host. Older systemd that rejects the extra properties is handled
-    # by the probe (``_SYSTEMD_SCOPE_MEM_PROPS`` drops them).
     mem_props = (
         [
             "--property", f"MemoryHigh={memory_max_bytes}",
@@ -162,9 +182,6 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     )
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        # LOCAL PATCH: every worker lands in the same slice as the gateway, so the slice
-        # cap bounds the gateway+worker SUM (3 workers at 4G + gateway 9G = 21G on a 16G
-        # host = global OOM). Per-process caps stay; the total cannot exceed the budget.
         "--slice", _worker_slice(),
         "--property", "MemoryAccounting=yes", *limit, *mem_props,
         "--", *argv,
@@ -241,10 +258,10 @@ def _systemd_run_user_scope_available() -> bool:
     the user D-Bus bus even with the binary on PATH (every spawn would fail with
     ``Failed to connect to user bus``), so a cheap probe is run and cached.
 
-    Use ``/bin/sh -c 'exit 0'``: NixOS provides ``/bin/sh`` but not ``/bin/true``
+    Use ``/bin/sh`` and its builtins only: NixOS provides ``/bin/sh`` but not ``/bin/true``
     (#105365), regardless of the gateway service's PATH."""
     global _SYSTEMD_SCOPE_AVAILABLE, _SYSTEMD_SCOPE_PROBED_AT, _SYSTEMD_RUN_NO_EXPAND
-    global _SYSTEMD_SCOPE_MEM_PROPS
+    global _OOM_PREFERENCE_PREFIX, _SYSTEMD_SCOPE_MEM_PROPS
     verdict = _systemd_scope_cached()
     if verdict is not None:
         return verdict
@@ -263,9 +280,15 @@ def _systemd_run_user_scope_available() -> bool:
                 if binary:
                     # Unique unit avoids collisions; the timeout bounds D-Bus.
                     probe_unit = f"hermes-probe-scope-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                    choom = shutil.which("choom")
+                    prefix = [choom, "-n", str(_CHILD_OOM_SCORE_ADJ), "--"] if choom else []
                     for _attempt in range(3):
                         result = subprocess.run(
-                            _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
+                            # Exits 0 even when choom fails, so that cannot cost the scope; stdout is the
+                            # score a command started through the prefix really got.
+                            _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", '"$@"; exit 0', "sh",
+                                                *prefix, "/bin/sh", "-c",
+                                                'read -r n </proc/self/oom_score_adj && echo "$n"'),
                             stdin=subprocess.DEVNULL, capture_output=True,
                             timeout=3,
                             env=systemd_user_bus_env(),
@@ -281,13 +304,18 @@ def _systemd_run_user_scope_available() -> bool:
                         if _SYSTEMD_SCOPE_MEM_PROPS and (
                             b"MemoryHigh" in stderr or b"MemorySwapMax" in stderr
                         ):
-                            # Older systemd rejects the extra resource controls: keep
-                            # the scope working (MemoryMax only) rather than failing
-                            # every worker spawn.
+                            # Older systemd rejects PR #1's extra resource controls.
                             _SYSTEMD_SCOPE_MEM_PROPS = False
                             continue
                         break
                     available = result.returncode == 0
+                    raised = (result.stdout or b"").strip() == str(_CHILD_OOM_SCORE_ADJ).encode()
+                    _OOM_PREFERENCE_PREFIX = prefix if available and raised else []
+                    if available and not raised:
+                        _warn_scope_degraded_once(
+                            "could not raise the OOM score of gateway children (choom from util-linux)",
+                            consequence="if this host runs out of memory, the kernel may kill the gateway "
+                                        "instead of the command that used it up")
                     if not available:
                         logger.debug(
                             "systemd-run --user --scope probe failed (rc=%s): %s",
@@ -323,7 +351,8 @@ def _is_supervised_gateway_process() -> bool:
 def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
                               prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
-    memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
+    memory accounting, so an OOM in the worker cannot kill the gateway cgroup, and make it
+    the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``).
 
     ``--collect`` makes the transient scope self-clean after exit; ``--unit`` gives it a recognisable name
     for ``systemctl --user status`` / journalctl. See #70716.
@@ -334,10 +363,11 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
     if binary is None:
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
-    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *shell_argv, memory_max=memory_max)
+    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *_OOM_PREFERENCE_PREFIX, *shell_argv,
+                               memory_max=memory_max)
 
 
-_scope_degraded_warned = False
+_scope_degraded_warned: set[str] = set()
 
 
 class RestartSafeScopeUnavailable(RuntimeError):
@@ -350,12 +380,10 @@ class RestartSafeScopeUnavailable(RuntimeError):
 
 
 def _warn_scope_degraded_once(detail: str, *, consequence: str) -> None:
-    """Warn once per process: the condition is host-level and the probe verdict
-    is cached, so this would otherwise fire on every cron dispatch."""
-    global _scope_degraded_warned
-    if _scope_degraded_warned:
+    """Warn once per consequence; different callers need their own remedy."""
+    if consequence in _scope_degraded_warned:
         return
-    _scope_degraded_warned = True
+    _scope_degraded_warned.add(consequence)
     logger.warning("%s; %s", detail, consequence)
 
 
@@ -410,7 +438,7 @@ def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
 
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
-    outlives_parent: bool = False,
+    outlives_parent: bool = False, degraded_consequence: str = _CRON_DEGRADED_CONSEQUENCE,
 ) -> GatewayChildDispatch:
     """Place a managed-systemd gateway child outside the gateway cgroup.
 
@@ -447,7 +475,7 @@ def restart_safe_gateway_child_argv(
                 raise RestartSafeScopeUnavailable(
                     f"cannot create restart-safe systemd scope for gateway child: {detail}"
                 )
-            _warn_scope_degraded_once(f"managed gateway: {detail}", consequence=_CRON_DEGRADED_CONSEQUENCE)
+            _warn_scope_degraded_once(f"managed gateway: {detail}", consequence=degraded_consequence)
         else:
             _warn_scope_degraded_once(f"systemd unit dispatch: {detail}", consequence=_UNIT_DEGRADED_CONSEQUENCE)
         return GatewayChildDispatch("degraded", command)
