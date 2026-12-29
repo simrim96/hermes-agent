@@ -241,6 +241,10 @@ def handle_api_interrupt(
             "display_metadata": {"interrupted": True},
         })
         final_response = _partial
+        # The endpoint answered and the transcript keeps the reply: the Codex Persistent updates it carried stay
+        # (a discarded reply, above or on a redirect, leaves them to be taken back on a refusal).
+        from agent.codex_persistent_turn import request_accepted
+        request_accepted(agent)
     else:
         final_response = f"{INTERRUPT_WAITING_FOR_MODEL_PREFIX}{api_elapsed:.1f}s elapsed)."
     agent._persist_session(messages, conversation_history)
@@ -283,12 +287,12 @@ def nous_rate_limit_guard(
             pass
         try:
             from agent.nous_rate_guard import (
-                active_nous_cooldown, format_remaining as _fmt_nous_remaining
+                active_nous_cooldown, format_remaining as _fmt_nous_remaining, on_chatgpt_plan
             )
             from hermes_cli import anon_auth
             _anonymous = anon_auth.is_anonymous_agent(agent)
             cooldown = active_nous_cooldown(anonymous=_anonymous)
-            if cooldown is not None:
+            if cooldown is not None and not on_chatgpt_plan(agent.api_key, agent.model):
                 _nous_remaining = cooldown.reset_at - time.time()
                 reset = _fmt_nous_remaining(_nous_remaining)
                 if _anonymous and cooldown.trial_used:  # never refills: the sign-in card, no Retry
